@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:47:31 -0500
+Subject: [PATCH 18/18] shell: with the panels stacked the clock is on the
+ lower one
+
+Centred on the display, the lock screen's clock stood on the hinge.
+---
+ src/shell.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/shell.c b/src/shell.c
+index f924a73..b5a0560 100644
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -559,7 +559,7 @@ phosh_shell_sync_stacked_css (PhoshShell *self)
+   lower = seam.y + seam.height;
+   css = g_strdup_printf (
+     "#top-bar > :last-child { opacity: 1; }\n"
+-    "phosh-lockscreen .p-large { min-width: 0; }\n"
++    "phosh-lockscreen .p-large { min-width: 0; margin-top: %dpx; }\n"
+     "#phosh-lockscreen-clock, #phosh-lockscreen-date { margin-left: 0; min-width: 0; }\n"
+     "phosh-lockscreen scrolledwindow { margin-right: 0; }\n"
+     ".phosh-lockscreen-arrow { margin-left: 0; }\n"
+@@ -569,7 +569,7 @@ phosh_shell_sync_stacked_css (PhoshShell *self)
+     ".phosh-system-modal-dialog { margin-right: 0; margin-bottom: %dpx; }\n"
+     "#home-bar, .phosh-search-bar, #phosh-filter-adaptive-btn { margin-left: 0; }\n"
+     "phosh-app-grid-button, phosh-app-grid-folder-button { min-width: 0; }\n",
+-    lower, lower, lower);
++    lower, lower, lower, lower);
+ 
+   priv->stacked_css = gtk_css_provider_new ();
+   gtk_css_provider_load_from_data (priv->stacked_css, css, -1, NULL);
+-- 
+2.43.0
+

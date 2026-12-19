@@ -196,6 +196,7 @@ bee1861):
 - 0015 a home that is destroyed stops listening for taken panels
 - 0017 the lock screen's call page has a name, so `gtk.css` keeps a call on
   a locked phone off the hinge
+- 0018 with the panels stacked the lock screen's clock is on the lower one
 
 **The keyboard** (`osk-patches-stevia/`, on droidian's phosh-osk-stevia
 `group/next/phosh-0.55`, cfcbe7a): see below. 0004 follows the display when it
