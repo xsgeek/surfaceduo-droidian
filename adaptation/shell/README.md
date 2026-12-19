@@ -197,6 +197,8 @@ bee1861):
 - 0017 the lock screen's call page has a name, so `gtk.css` keeps a call on
   a locked phone off the hinge
 - 0018 with the panels stacked the lock screen's clock is on the lower one
+- 0019 the sound settings stop listening for phone streams when destroyed (the
+  shell crashed on a call after the display had been turned)
 
 **The keyboard** (`osk-patches-stevia/`, on droidian's phosh-osk-stevia
 `group/next/phosh-0.55`, cfcbe7a): see below. 0004 follows the display when it
@@ -446,3 +448,9 @@ The Duo's panels are OLED and are driven by DCS commands through the mdss
 nodes, so `panel0`/`panel1` are the real ones. Reading `backlight` tells you
 nothing: it says 4095 no matter what the screen is doing.
 
+## callaudiod
+
+`callaudiod-patches/` is for Droidian's callaudiod `0.1.10` (`65b1bbd`): without
+a builtin mic or wired headset port on the source it crashed at every switch
+into or out of call mode. Build it with meson as usual and replace
+`/usr/bin/callaudiod`.

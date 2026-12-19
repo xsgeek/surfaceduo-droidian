@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:01:47 -0500
+Subject: [PATCH] cad-pulse: don't crash when no input port is available
+
+get_available_source_port() returns NULL when a droid source has neither
+a builtin mic nor a wired headset port available. set_input_port() passed
+that to strcmp(), so every mode switch crashed the daemon. Leave the port
+alone then, like set_output_port() does.
+---
+ src/cad-pulse.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/cad-pulse.c b/src/cad-pulse.c
+index 887c0c9..c2f69eb 100644
+--- a/src/cad-pulse.c
++++ b/src/cad-pulse.c
+@@ -1213,7 +1213,7 @@ static void set_input_port(pa_context *ctx, const pa_source_info *info, int eol,
+ 
+     g_debug("active source port is '%s', target source port is '%s'", info->active_port->name, target_port);
+ 
+-    if (strcmp(info->active_port->name, target_port) != 0) {
++    if (target_port && g_strcmp0(info->active_port->name, target_port) != 0) {
+         g_debug("switching to target source port '%s'", target_port);
+         op = pa_context_set_source_port_by_index(ctx, operation->pulse->source_id,
+                                                  target_port,
+-- 
+2.43.0
+

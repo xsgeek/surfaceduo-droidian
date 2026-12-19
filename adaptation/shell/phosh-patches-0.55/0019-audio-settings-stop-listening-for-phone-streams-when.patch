@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:01:47 -0500
+Subject: [PATCH 19/19] audio-settings: stop listening for phone streams when
+ destroyed
+
+The mixer control outlives the widget. Once a top panel had been
+destroyed, the next call's sound stream was announced to freed memory
+and the shell crashed, which blanked and locked the screen. Panels are
+recreated when a display with a seam is turned.
+---
+ src/settings/audio-settings.c | 22 ++++++++++++++--------
+ 1 file changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/src/settings/audio-settings.c b/src/settings/audio-settings.c
+index 49ab4d0..ea66c07 100644
+--- a/src/settings/audio-settings.c
++++ b/src/settings/audio-settings.c
+@@ -175,6 +175,10 @@ mixer_control_phone_stream_removed_cb (GvcMixerControl    *mixer,
+ 
+   gtk_widget_hide (GTK_WIDGET (self->phone_vol_bar));
+ 
++  /* Created during the call: never saw the stream being added */
++  if (!self->phone_stream)
++    return;
++
+   g_signal_handlers_disconnect_by_data (self->phone_stream, self);
+ 
+   g_clear_object (&self->phone_stream);
+@@ -532,14 +536,16 @@ phosh_audio_settings_init (PhoshAudioSettings *self)
+                     "value-changed",
+                     G_CALLBACK (phone_vol_bar_value_changed_cb),
+                     self);
+-  g_signal_connect (mixer_control,
+-                    "phone-stream-added",
+-                    G_CALLBACK (mixer_control_phone_stream_added_cb),
+-                    self);
+-  g_signal_connect (mixer_control,
+-                    "phone-stream-removed",
+-                    G_CALLBACK (mixer_control_phone_stream_removed_cb),
+-                    self);
++  g_signal_connect_object (mixer_control,
++                           "phone-stream-added",
++                           G_CALLBACK (mixer_control_phone_stream_added_cb),
++                           self,
++                           G_CONNECT_DEFAULT);
++  g_signal_connect_object (mixer_control,
++                           "phone-stream-removed",
++                           G_CALLBACK (mixer_control_phone_stream_removed_cb),
++                           self,
++                           G_CONNECT_DEFAULT);
+   g_object_bind_property (self->phone_vol_bar, "visible",
+                           self->output_vol_bar, "visible",
+                           G_BINDING_INVERT_BOOLEAN);
+-- 
+2.43.0
+

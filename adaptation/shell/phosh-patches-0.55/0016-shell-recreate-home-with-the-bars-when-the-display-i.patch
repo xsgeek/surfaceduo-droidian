@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: xsgeek <xsgeek@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 19:33:11 -0500
-Subject: [PATCH 16/18] shell: recreate home with the bars when the display is
+Subject: [PATCH 16/19] shell: recreate home with the bars when the display is
  turned
 
 ---
