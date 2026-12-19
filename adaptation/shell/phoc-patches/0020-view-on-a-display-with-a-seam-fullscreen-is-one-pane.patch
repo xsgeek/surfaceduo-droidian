@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:21:32 -0500
+Subject: [PATCH 20/21] view: on a display with a seam fullscreen is one panel
+
+A fullscreen window was the one thing left that covered the hinge: a
+video lost its middle and the shell's bars stood over it. Keep it on its
+panel, with fullscreen-span = true in phoc.ini for the old way.
+---
+ src/settings.c |  3 +++
+ src/settings.h |  1 +
+ src/view.c     | 54 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 58 insertions(+)
+
+diff --git a/src/settings.c b/src/settings.c
+index 48a985a..c3059cf 100644
+--- a/src/settings.c
++++ b/src/settings.c
+@@ -219,6 +219,9 @@ config_ini_handler (PhocConfig *config, const char *section, const char *name, c
+         g_critical ("Invalid modeline: %s", value);
+     } else if (strcmp (name, "scale-filter") == 0) {
+       oc->scale_filter = parse_scale_filter (value);
++    } else if (strcmp (name, "fullscreen-span") == 0) {
++      /* With a tiling-seam: fullscreen over both panels, not on one */
++      oc->fullscreen_span = strcasecmp (value, "true") == 0;
+     } else if (strcmp (name, "tiling-seam") == 0) {
+       /* A column in the middle of the output that tiled views keep out of,
+        * as a fraction of the output's width: a hinge between two panels
+diff --git a/src/settings.h b/src/settings.h
+index b2191ea..4b561aa 100644
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -24,6 +24,7 @@ typedef struct _PhocOutputConfig {
+   PhocOutputScaleFilter    scale_filter;
+   bool                     drm_panel_orientation;
+   float                    seam;
++  bool                     fullscreen_span;
+ 
+   struct PhocMode {
+     int   width, height;
+diff --git a/src/view.c b/src/view.c
+index 2e98155..757297f 100644
+--- a/src/view.c
++++ b/src/view.c
+@@ -992,6 +992,29 @@ phoc_view_restore (PhocView *self)
+   view_update_scale (self);             /* no tile to fit into any more */
+ }
+ 
++/*
++ * Whether fullscreen means one panel for this view: on an output with a
++ * `tiling-seam`, unless its configuration says `fullscreen-span = true`.
++ */
++static gboolean
++phoc_view_wants_panel_fullscreen (PhocView *self, PhocOutput *output)
++{
++  PhocViewPrivate *priv = phoc_view_get_instance_private (self);
++  PhocOutputConfig *oc;
++
++  /* once on, it is turned off the same way */
++  if (priv->panel_fullscreen)
++    return TRUE;
++
++  if (!output)
++    output = phoc_view_get_output (self);
++  if (!output)
++    return FALSE;
++
++  oc = phoc_config_get_output (phoc_server_get_config (phoc_server_get_default ()), output);
++  return oc && oc->seam > 0 && !oc->fullscreen_span;
++}
++
+ /**
+  * phoc_view_set_fullscreen:
+  * @view: The view
+@@ -1013,6 +1036,33 @@ phoc_view_set_fullscreen (PhocView *view, bool fullscreen, PhocOutput *output)
+ 
+   bool was_fullscreen = phoc_view_is_fullscreen (view);
+ 
++  /* On an output made of two panels fullscreen is one panel, as maximized is:
++   * a video across the hinge loses its middle. The client is told it is
++   * fullscreen and drops its header bar; here it stays a maximized window, so
++   * the other panel, the shell and the keyboard go on as they are. */
++  if (!was_fullscreen && phoc_view_wants_panel_fullscreen (view, output)) {
++    if (priv->panel_fullscreen == fullscreen)
++      return;
++
++    if (fullscreen && phoc_view_is_mapped (view))
++      g_return_if_fail (phoc_input_view_has_focus (input, view));
++
++    priv->panel_fullscreen = fullscreen;
++    PHOC_VIEW_GET_CLASS (view)->set_fullscreen (view, fullscreen);
++    if (priv->toplevel_handle)
++      wlr_foreign_toplevel_handle_v1_set_fullscreen (priv->toplevel_handle, fullscreen);
++
++    if (fullscreen && priv->state == PHOC_VIEW_STATE_FLOATING) {
++      priv->panel_fullscreen_restore = TRUE;
++      phoc_view_maximize (view, output);
++    } else if (!fullscreen && priv->panel_fullscreen_restore) {
++      priv->panel_fullscreen_restore = FALSE;
++      if (!phoc_view_want_auto_maximize (view))
++        phoc_view_restore (view);
++    }
++    return;
++  }
++
+   if (was_fullscreen != fullscreen) {
+     /* don't allow unfocused surfaces to make themselves fullscreen */
+     if (fullscreen && phoc_view_is_mapped (view))
+@@ -1658,6 +1708,10 @@ phoc_view_unmap (PhocView *view)
+   wl_list_remove (&priv->surface_new_subsurface.link);
+   phoc_view_drop_child_surfaces (view);
+ 
++  priv->panel_fullscreen = FALSE;
++  priv->panel_fullscreen_restore = FALSE;
++  priv->seam_known = FALSE;
++
+   if (phoc_view_is_fullscreen (view)) {
+     phoc_output_damage_whole (priv->fullscreen_output);
+     priv->fullscreen_output->fullscreen_view = NULL;
+-- 
+2.43.0
+

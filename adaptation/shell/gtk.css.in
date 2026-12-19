@@ -114,6 +114,14 @@ phosh-lockscreen scrolledwindow {
   margin-left: @RIGHT@px;
 }
 
+/* A call on a locked phone, and the widgets on the page beside it: one centred
+   box each, so the caller's number and picture were cut in two and the answer
+   button began at the hinge. The names are given by the port's phosh patches. */
+.phosh-lockscreen-call,
+.phosh-lockscreen-widgets {
+  margin-left: @RIGHT@px;
+}
+
 /* The hint under the arrow has no name of its own, only "dim-label" - and so
    does the artist line in the media player, which shares this screen, hidden
    in a revealer. A revealer that shows nothing still asks for its child's

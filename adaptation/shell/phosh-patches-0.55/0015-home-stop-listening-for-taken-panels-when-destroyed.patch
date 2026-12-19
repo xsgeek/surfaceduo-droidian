@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:30:38 -0500
+Subject: [PATCH 15/17] home: stop listening for taken panels when destroyed
+
+The compositor's events went to the home that had asked for them, freed or
+not, and a new one could not ask again.
+---
+ src/home.c | 26 ++++++++++++++++++++------
+ 1 file changed, 20 insertions(+), 6 deletions(-)
+
+diff --git a/src/home.c b/src/home.c
+index 33d787d..98b7595 100644
+--- a/src/home.c
++++ b/src/home.c
+@@ -489,11 +489,16 @@ phosh_home_sync_panels (PhoshHome *self)
+ static void
+ on_panels_taken (void *data, struct phosh_private *phosh_private, uint32_t panels)
+ {
+-  PhoshHome *self = PHOSH_HOME (data);
+-  guint was = self->panels_taken;
+-  gboolean was_one = was == 1 || was == 2;
+-  gboolean is_one = panels == 1 || panels == 2;
++  PhoshHome *self = data;
++  gboolean was_one, is_one = panels == 1 || panels == 2;
++  guint was;
++
++  /* between two homes */
++  if (!self)
++    return;
+ 
++  was = self->panels_taken;
++  was_one = was == 1 || was == 2;
+   g_debug ("Panels taken: %u", panels);
+   if (panels != self->panels_taken)
+     self->overview_forced = FALSE;
+@@ -1144,8 +1149,12 @@ phosh_home_constructed (GObject *object)
+     struct phosh_private *phosh_private = phosh_wayland_get_phosh_private (wl);
+ 
+     if (phosh_private &&
+-        phosh_private_get_version (phosh_private) >= PHOSH_PRIVATE_PANELS_TAKEN_SINCE_VERSION)
+-      self->follows_panels = !phosh_private_add_listener (phosh_private, &phosh_private_listener, self);
++        phosh_private_get_version (phosh_private) >= PHOSH_PRIVATE_PANELS_TAKEN_SINCE_VERSION) {
++      /* The listener can be set once only: a home made anew takes it over */
++      if (phosh_private_add_listener (phosh_private, &phosh_private_listener, self))
++        phosh_private_set_user_data (phosh_private, self);
++      self->follows_panels = TRUE;
++    }
+   }
+ }
+ 
+@@ -1154,6 +1163,11 @@ static void
+ phosh_home_dispose (GObject *object)
+ {
+   PhoshHome *self = PHOSH_HOME (object);
++  struct phosh_private *phosh_private = phosh_wayland_get_phosh_private (phosh_wayland_get_default ());
++
++  /* or the next event goes to freed memory */
++  if (phosh_private && phosh_private_get_user_data (phosh_private) == self)
++    phosh_private_set_user_data (phosh_private, NULL);
+ 
+   g_clear_object (&self->settings);
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:21:32 -0500
+Subject: [PATCH 19/21] view: with the panels stacked a window has one of them
+ too
+
+Turned a quarter, an output with a tiling-seam lost all that the seam
+meant: a window filled both panels with the hinge across its middle.
+Give it the upper or the lower panel, and keep it on the physical panel
+it stood on when the device is turned.
+---
+ src/desktop.c |  10 ++++-
+ src/view.c    | 116 ++++++++++++++++++++++++++++++++++++++++++++++----
+ 2 files changed, 116 insertions(+), 10 deletions(-)
+
+diff --git a/src/desktop.c b/src/desktop.c
+index 6a49b4f..f377422 100644
+--- a/src/desktop.c
++++ b/src/desktop.c
+@@ -361,7 +361,7 @@ phoc_desktop_view_check_visibility (PhocDesktop *self, PhocView *view)
+    * window on the other panel stays in sight beside it. */
+   PhocOutputConfig *oc = phoc_config_get_output (phoc_server_get_config (phoc_server_get_default ()),
+                                                  output);
+-  if (oc && oc->seam > 0 && output->usable_area.width > output->usable_area.height) {
++  if (oc && oc->seam > 0) {
+     struct wlr_box view_box;
+ 
+     phoc_view_get_box (view, &view_box);
+@@ -1473,10 +1473,16 @@ phoc_desktop_update_panels_taken (PhocDesktop *self, PhocOutput *output)
+     return;
+ 
+   oc = phoc_config_get_output (phoc_server_get_config (phoc_server_get_default ()), output);
+-  if (!oc || oc->seam <= 0 || output->usable_area.width <= output->usable_area.height)
++  if (!oc || oc->seam <= 0)
+     return;
+ 
+   wlr_output_layout_get_box (self->layout, output->wlr_output, &output_box);
++  if (output_box.height > output_box.width) {
++    /* stacked, the shell has no desktop for one panel: none is said taken,
++     * and turned back the panels are said anew */
++    phoc_phosh_private_set_panels_taken (priv->phosh, 0);
++    return;
++  }
+   for (GList *l = priv->views->head; l; l = l->next) {
+     PhocView *view = PHOC_VIEW (l->data);
+     struct wlr_box box, overlap;
+diff --git a/src/view.c b/src/view.c
+index 82f1a56..2e98155 100644
+--- a/src/view.c
++++ b/src/view.c
+@@ -68,6 +68,14 @@ typedef struct _PhocViewPrivate {
+ 
+   PhocOutput    *fullscreen_output;
+ 
++  /* On an output with a tiling-seam: fullscreen to the client, one panel to us */
++  gboolean       panel_fullscreen;
++  gboolean       panel_fullscreen_restore;
++  /* ...and which physical half (0, 1) the view stood on, under which transform */
++  gboolean       seam_known;
++  int            seam_half;
++  enum wl_output_transform seam_transform;
++
+   gulong         notify_scale_to_fit_id;
+   gboolean       scale_to_fit;
+   char          *activation_token;
+@@ -795,6 +803,23 @@ get_panel_box (PhocView               *self,
+    * in its configuration): the halves stop short of the hinge, which sits in
+    * the middle of the output, rather than each reaching half way into it. */
+   oc = phoc_config_get_output (phoc_server_get_config (phoc_server_get_default ()), output);
++  if (oc && oc->seam > 0 && output_box.height > output_box.width) {
++    /* Turned a quarter the panels are stacked: "left" is the upper one. What
++     * reserves the bottom there spans the output and is in usable_area. */
++    int top, bottom;
++
++    seam = (int) (oc->seam * output_box.height + 0.5);
++    top = output_box.y + output_box.height / 2 - seam / 2;
++    bottom = output_box.y + output_box.height / 2 + (seam - seam / 2);
++    *box = usable_area;
++    if (dir == PHOC_VIEW_TILE_LEFT) {
++      box->height = MIN (top, usable_area.y + usable_area.height) - box->y;
++    } else {
++      box->y = bottom;
++      box->height = usable_area.y + usable_area.height - bottom;
++    }
++    return TRUE;
++  }
+   if (oc && oc->seam > 0)
+     seam = (int) (oc->seam * output_box.width + 0.5);
+ 
+@@ -1230,7 +1255,27 @@ view_center (PhocView *view, PhocOutput *output)
+    * touched last - the one its launcher was tapped on - and made no wider
+    * than that panel, instead of being centred on the hinge across both. */
+   oc = phoc_config_get_output (phoc_server_get_config (phoc_server_get_default ()), output);
+-  if (oc && oc->seam > 0 && usable_area.width > usable_area.height) {
++  if (oc && oc->seam > 0 && usable_area.width <= usable_area.height) {
++    /* stacked: the same, between the upper and the lower panel */
++    struct wlr_box output_box;
++    int seam, centre, end = usable_area.y + usable_area.height;
++    double py;
++
++    wlr_output_layout_get_box (desktop->layout, output->wlr_output, &output_box);
++    seam = (int) (oc->seam * output_box.height + 0.5);
++    centre = output_box.height / 2;
++    py = (seat->touch_x > 0 ? seat->touch_y : cursor->cursor->y) - l_output->y;
++    if (py < centre) {
++      usable_area.height = MIN (centre - seam / 2, end) - usable_area.y;
++    } else {
++      usable_area.y = centre + (seam - seam / 2);
++      usable_area.height = end - usable_area.y;
++    }
++    if (box.height > usable_area.height) {
++      phoc_view_resize (view, box.width / priv->scale, usable_area.height / priv->scale);
++      box.height = usable_area.height;
++    }
++  } else if (oc && oc->seam > 0) {
+     struct wlr_box output_box;
+     int seam, centre;
+     double px;
+@@ -1357,8 +1402,35 @@ view_place_fitted (PhocView *self, const struct wlr_box *box)
+ 
+ 
+ /*
+- * On an output with a `tiling-seam` in landscape - two panels and a hinge -
+- * which panel the view is on: the one its centre is over.
++ * Which side of the seam a physical half of the output shows on as the output
++ * is turned now: left or right, or upper (left) and lower (right) when the
++ * panels are stacked.
++ */
++static PhocViewTileDirection
++seam_half_to_side (PhocOutput *output, int half)
++{
++  struct wlr_output *wlr_output = output->wlr_output;
++  struct wlr_box src = { half ? wlr_output->width / 2 : 0, 0,
++                         wlr_output->width / 2, wlr_output->height };
++  struct wlr_box dst;
++  int width, height;
++  gboolean first;
++
++  wlr_output_transformed_resolution (wlr_output, &width, &height);
++  wlr_box_transform (&dst, &src, wlr_output->transform, wlr_output->width, wlr_output->height);
++  if (width >= height)
++    first = dst.x + dst.width / 2 < width / 2;
++  else
++    first = dst.y + dst.height / 2 < height / 2;
++
++  return first ? PHOC_VIEW_TILE_LEFT : PHOC_VIEW_TILE_RIGHT;
++}
++
++
++/*
++ * On an output with a `tiling-seam` - two panels and a hinge - which panel the
++ * view is on: the one its centre is over. Turning the device keeps a window on
++ * the panel it was on, wherever its old box falls on the turned output.
+  */
+ static gboolean
+ view_seam_side (PhocView *self, PhocOutput *output, PhocViewTileDirection *dir)
+@@ -1367,14 +1439,22 @@ view_seam_side (PhocView *self, PhocOutput *output, PhocViewTileDirection *dir)
+   PhocViewPrivate *priv = phoc_view_get_instance_private (self);
+   PhocOutputConfig *oc;
+   struct wlr_box output_box;
+-  double centre;
++  double centre, middle;
++  gboolean stacked;
+ 
+   oc = phoc_config_get_output (phoc_server_get_config (phoc_server_get_default ()), output);
+-  if (!oc || oc->seam <= 0 || output->usable_area.width <= output->usable_area.height)
++  if (!oc || oc->seam <= 0)
+     return FALSE;
+ 
+   wlr_output_layout_get_box (desktop->layout, output->wlr_output, &output_box);
+-  centre = self->box.x + self->box.width * priv->scale / 2.0;
++  stacked = output_box.height > output_box.width;
++  if (stacked) {
++    centre = self->box.y + self->box.height * priv->scale / 2.0;
++    middle = output_box.y + output_box.height / 2.0;
++  } else {
++    centre = self->box.x + self->box.width * priv->scale / 2.0;
++    middle = output_box.x + output_box.width / 2.0;
++  }
+   /* A window maximized before it is mapped - auto-maximize does it at its
+    * first commit - has not been placed yet and stands at the output's
+    * corner: it goes to the panel touched last, where its launcher was
+@@ -1385,10 +1465,30 @@ view_seam_side (PhocView *self, PhocOutput *output, PhocViewTileDirection *dir)
+ 
+     if (seat) {
+       PhocCursor *cursor = phoc_seat_get_cursor (seat);
+-      centre = seat->touch_x > 0 ? seat->touch_x : cursor->cursor->x;
++      if (stacked)
++        centre = seat->touch_x > 0 ? seat->touch_y : cursor->cursor->y;
++      else
++        centre = seat->touch_x > 0 ? seat->touch_x : cursor->cursor->x;
++    }
++  }
++  *dir = centre < middle ? PHOC_VIEW_TILE_LEFT : PHOC_VIEW_TILE_RIGHT;
++
++  if (!phoc_view_is_mapped (self))
++    return TRUE;
++
++  /* Turned since it was placed: the half it stood on, until it has got there */
++  if (priv->seam_known && priv->seam_transform != output->wlr_output->transform) {
++    PhocViewTileDirection side = seam_half_to_side (output, priv->seam_half);
++
++    if (side != *dir) {
++      *dir = side;
++      return TRUE;
+     }
+   }
+-  *dir = centre < output_box.x + output_box.width / 2.0 ? PHOC_VIEW_TILE_LEFT : PHOC_VIEW_TILE_RIGHT;
++  priv->seam_known = TRUE;
++  priv->seam_transform = output->wlr_output->transform;
++  priv->seam_half = seam_half_to_side (output, 0) == *dir ? 0 : 1;
++
+   return TRUE;
+ }
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:40:58 -0500
+Subject: [PATCH 17/17] lockscreen: name the call page
+
+A stylesheet could not reach it, and a call coming in on a locked phone with
+a seam had the caller cut in two by the hinge.
+---
+ src/shell.c          | 3 ++-
+ src/ui/lockscreen.ui | 6 ++++++
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/shell.c b/src/shell.c
+index 2e1a676..f924a73 100644
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -564,11 +564,12 @@ phosh_shell_sync_stacked_css (PhoshShell *self)
+     "phosh-lockscreen scrolledwindow { margin-right: 0; }\n"
+     ".phosh-lockscreen-arrow { margin-left: 0; }\n"
+     ".phosh-lockscreen-unlocker { margin-left: 0; margin-top: %dpx; }\n"
++    ".phosh-lockscreen-call, .phosh-lockscreen-widgets { margin-left: 0; margin-top: %dpx; }\n"
+     "phosh-lockscreen deck > box > box > label.dim-label { margin-left: 0; }\n"
+     ".phosh-system-modal-dialog { margin-right: 0; margin-bottom: %dpx; }\n"
+     "#home-bar, .phosh-search-bar, #phosh-filter-adaptive-btn { margin-left: 0; }\n"
+     "phosh-app-grid-button, phosh-app-grid-folder-button { min-width: 0; }\n",
+-    lower, lower);
++    lower, lower, lower);
+ 
+   priv->stacked_css = gtk_css_provider_new ();
+   gtk_css_provider_load_from_data (priv->stacked_css, css, -1, NULL);
+diff --git a/src/ui/lockscreen.ui b/src/ui/lockscreen.ui
+index cd4ac56..6701dce 100644
+--- a/src/ui/lockscreen.ui
++++ b/src/ui/lockscreen.ui
+@@ -27,6 +27,9 @@
+                 <!-- PHOSH_TOP_PANEL_HEIGHT -->
+                 <property name="margin-top">32</property>
+                 <property name="spacing">12</property>
++                <style>
++                  <class name="phosh-lockscreen-widgets"/>
++                </style>
+                 <child>
+                   <object class="GtkButton">
+                     <property name="visible">1</property>
+@@ -229,6 +232,9 @@
+                 <!-- PHOSH_TOP_PANEL_HEIGHT -->
+                 <property name="margin-top">32</property>
+                 <property name="spacing">12</property>
++                <style>
++                  <class name="phosh-lockscreen-call"/>
++                </style>
+                 <child>
+                   <object class="GtkButton">
+                     <property name="visible">1</property>
+-- 
+2.43.0
+

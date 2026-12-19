@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:21:32 -0500
+Subject: [PATCH 13/17] audio-settings: the phone volume bar is a
+ PhoshChannelBar
+
+The class was renamed and the template was not, so building the template
+failed and the sound part of the quick settings came up without it.
+---
+ src/ui/audio-settings.ui | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/ui/audio-settings.ui b/src/ui/audio-settings.ui
+index 3b7ef1b..2ccc50d 100644
+--- a/src/ui/audio-settings.ui
++++ b/src/ui/audio-settings.ui
+@@ -16,7 +16,7 @@
+               </object>
+             </child>
+             <child>
+-              <object class="GvcChannelBar" id="phone_vol_bar">
++              <object class="PhoshChannelBar" id="phone_vol_bar">
+                 <property name="visible">False</property>
+                 <property name="icon-name">call-start-symbolic</property>
+               </object>
+-- 
+2.43.0
+

@@ -1,0 +1,531 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:21:32 -0500
+Subject: [PATCH 14/17] shell: a display with a seam can be turned
+
+The bars, home and the stylesheet were laid out for two panels side by
+side once and stayed so when the device was turned: the bar ended in the
+middle of the display and home reached past its edge. Lay them out again
+whenever the display changes, and with the panels stacked keep the lock
+screen and the dialogs on one panel.
+---
+ src/home.c           |  25 +++-
+ src/layout-manager.c |  92 +++++++++++----
+ src/layout-manager.h |   2 +
+ src/shell.c          | 264 +++++++++++++++++++++++++++++++------------
+ 4 files changed, 289 insertions(+), 94 deletions(-)
+
+diff --git a/src/home.c b/src/home.c
+index 5464f1b..33d787d 100644
+--- a/src/home.c
++++ b/src/home.c
+@@ -438,7 +438,7 @@ phosh_home_sync_panels (PhoshHome *self)
+    * yet - the card of an app starting pushed the grid down for as long as
+    * it took. */
+   phosh_overview_set_hide_activities (PHOSH_OVERVIEW (self->overview),
+-                                      one || (self->panels_taken == 0 && self->follows_panels));
++                                      one || (self->panels_taken == 0 && phosh_home_follows_panels (self)));
+ 
+   phosh_layer_surface_get_margins (PHOSH_LAYER_SURFACE (self), &top, &right, &bottom, &left);
+   changed = left != want_left || right != want_right || one != self->on_one_panel;
+@@ -1081,6 +1081,24 @@ on_theme_name_changed (PhoshHome  *self, GParamSpec *pspec, PhoshStyleManager *s
+ }
+ 
+ 
++/* The display was turned: with its panels stacked there is no desktop on the
++ * free one, and home standing as it would cover the windows on both */
++static void
++on_monitor_configured (PhoshHome *self)
++{
++  PhoshShell *shell = phosh_shell_get_default ();
++  GdkRectangle seam;
++
++  if (self->on_one_panel && self->state == PHOSH_HOME_STATE_UNFOLDED &&
++      !phosh_layout_manager_get_seam (phosh_shell_get_layout_manager (shell), &seam)) {
++    phosh_home_set_state (self, PHOSH_HOME_STATE_FOLDED);
++    return;
++  }
++
++  phosh_home_sync_panels (self);
++}
++
++
+ static void
+ phosh_home_constructed (GObject *object)
+ {
+@@ -1109,6 +1127,11 @@ phosh_home_constructed (GObject *object)
+   g_object_set_data (G_OBJECT (self->osk_toggle_long_press), "phosh-home", self);
+ 
+   phosh_home_add_background (self);
++  /* after the layout manager, which hears of it first */
++  g_signal_connect_object (phosh_shell_get_primary_monitor (shell), "configured",
++                           G_CALLBACK (on_monitor_configured),
++                           self,
++                           G_CONNECT_SWAPPED | G_CONNECT_AFTER);
+   g_signal_connect_object (phosh_shell_get_style_manager (shell),
+                            "notify::theme-name",
+                            G_CALLBACK (on_theme_name_changed),
+diff --git a/src/layout-manager.c b/src/layout-manager.c
+index a5765db..bd4e8e4 100644
+--- a/src/layout-manager.c
++++ b/src/layout-manager.c
+@@ -502,39 +502,20 @@ phosh_layout_manager_get_box_shifts (PhoshLayoutManager *self,
+ }
+ 
+ 
+-/**
+- * phosh_layout_manager_get_seam:
+- * @self: The layout manager
+- * @seam: (out): The seam, in logical pixels
+- *
+- * A seam is a cutout that runs the whole height of the panel: a hinge
+- * between two halves of one display rather than a notch in the top of it.
+- * The Surface Duo has one, 84 physical pixels wide, dead in the middle.
+- *
+- * A shell that knows about it can treat the display as two, which is what
+- * the device looks like to the hand holding it.
+- *
+- * Returns: %TRUE if the display has a seam
+- */
+-gboolean
+-phosh_layout_manager_get_seam (PhoshLayoutManager *self, GdkRectangle *seam)
++/* The seam as the panel describes it, however the display is turned */
++static gboolean
++find_seam (PhoshLayoutManager *self, GdkRectangle *seam)
+ {
+   GListModel *cutouts;
+   float scale;
+   int height;
+ 
+-  g_return_val_if_fail (PHOSH_IS_LAYOUT_MANAGER (self), FALSE);
+-  g_return_val_if_fail (seam, FALSE);
+-
+   if (self->panel == NULL || self->builtin == NULL)
+     return FALSE;
+ 
+   if (g_settings_get_enum (self->settings, SHELL_LAYOUT_KEY) != PHOSH_SHELL_LAYOUT_DEVICE)
+     return FALSE;
+ 
+-  if (phosh_monitor_get_transform (self->builtin) != PHOSH_MONITOR_TRANSFORM_NORMAL)
+-    return FALSE;
+-
+   scale = phosh_monitor_get_fractional_scale (self->builtin);
+   height = self->builtin->height / scale;
+ 
+@@ -559,3 +540,70 @@ phosh_layout_manager_get_seam (PhoshLayoutManager *self, GdkRectangle *seam)
+ 
+   return FALSE;
+ }
++
++
++/**
++ * phosh_layout_manager_get_seam:
++ * @self: The layout manager
++ * @seam: (out): The seam, in logical pixels
++ *
++ * A seam is a cutout that runs the whole height of the panel: a hinge
++ * between two halves of one display rather than a notch in the top of it.
++ * The Surface Duo has one, 84 physical pixels wide, dead in the middle.
++ *
++ * A shell that knows about it can treat the display as two, which is what
++ * the device looks like to the hand holding it.
++ *
++ * Returns: %TRUE if the display has a seam
++ */
++gboolean
++phosh_layout_manager_get_seam (PhoshLayoutManager *self, GdkRectangle *seam)
++{
++  PhoshMonitorTransform transform;
++
++  g_return_val_if_fail (PHOSH_IS_LAYOUT_MANAGER (self), FALSE);
++  g_return_val_if_fail (seam, FALSE);
++
++  if (!self->builtin)
++    return FALSE;
++
++  /* in the middle, it is in the same place upside down */
++  transform = phosh_monitor_get_transform (self->builtin);
++  if (transform != PHOSH_MONITOR_TRANSFORM_NORMAL && transform != PHOSH_MONITOR_TRANSFORM_180)
++    return FALSE;
++
++  return find_seam (self, seam);
++}
++
++/**
++ * phosh_layout_manager_get_stacked_seam:
++ * @self: The layout manager
++ * @seam: (out): The seam, in logical pixels
++ *
++ * The seam of a display turned a quarter: it lies across the display, with
++ * one panel above and one below.
++ *
++ * Returns: %TRUE if the display has a seam and its panels are stacked
++ */
++gboolean
++phosh_layout_manager_get_stacked_seam (PhoshLayoutManager *self, GdkRectangle *seam)
++{
++  PhoshMonitorTransform transform;
++  GdkRectangle rect;
++
++  g_return_val_if_fail (PHOSH_IS_LAYOUT_MANAGER (self), FALSE);
++  g_return_val_if_fail (seam, FALSE);
++
++  if (!self->builtin)
++    return FALSE;
++
++  transform = phosh_monitor_get_transform (self->builtin);
++  if (transform != PHOSH_MONITOR_TRANSFORM_90 && transform != PHOSH_MONITOR_TRANSFORM_270)
++    return FALSE;
++
++  if (!find_seam (self, &rect))
++    return FALSE;
++
++  *seam = (GdkRectangle) { .x = rect.y, .y = rect.x, .width = rect.height, .height = rect.width };
++  return TRUE;
++}
+diff --git a/src/layout-manager.h b/src/layout-manager.h
+index 3eb450b..9e2e93e 100644
+--- a/src/layout-manager.h
++++ b/src/layout-manager.h
+@@ -27,4 +27,6 @@ void                         phosh_layout_manager_get_box_shifts       (PhoshLay
+                                                                         guint *settings_shift);
+ gboolean                     phosh_layout_manager_get_seam             (PhoshLayoutManager *self,
+                                                                         GdkRectangle *seam);
++gboolean                     phosh_layout_manager_get_stacked_seam     (PhoshLayoutManager *self,
++                                                                        GdkRectangle *seam);
+ G_END_DECLS
+diff --git a/src/shell.c b/src/shell.c
+index 1f2b05c..ac7def5 100644
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -148,6 +148,7 @@ typedef struct {
+    * two are independent: each folds, unfolds and drags on its own, so
+    * each half of the device has its own shade. NULL otherwise. */
+   PhoshDragSurface           *top_panel_right;
++  GtkCssProvider             *stacked_css;
+   /* where on the output an app was last launched from, or -1 (splash.c) */
+   int                         launch_x;
+   int                         last_launch_x;
+@@ -400,64 +401,74 @@ on_primary_monitor_power_mode_changed (PhoshShell *self, GParamSpec *pspec, Phos
+ }
+ 
+ 
++static void on_top_panel_activated (PhoshShell *self, PhoshTopPanel *window);
++static void on_top_panel_state_changed (PhoshShell *self, GParamSpec *pspec, PhoshTopPanel *top_panel);
++
++/* The far half's own bar and shade, on a display with a seam */
+ static void
+-on_primary_monitor_configured (PhoshShell *self, PhoshMonitor *monitor)
++far_panel_create (PhoshShell *self, PhoshMonitor *monitor, const GdkRectangle *seam)
+ {
+-  PhoshShellPrivate *priv;
+-  int height;
+-
+-  g_return_if_fail (PHOSH_IS_SHELL (self));
+-  g_return_if_fail (PHOSH_IS_MONITOR (monitor));
+-  priv = phosh_shell_get_instance_private (self);
+-
+-  phosh_shell_get_area (self, NULL, &height);
+-  phosh_layer_surface_set_size (PHOSH_LAYER_SURFACE (priv->top_panel), -1, height);
+-  /* The far half is a panel like any other and needs the same height. A
+-   * shade is as tall as the surface it unfolds inside; left at the bar's own
+-   * height, that one opened a finger's width and stopped there. */
+-  if (priv->top_panel_right)
+-    phosh_layer_surface_set_size (PHOSH_LAYER_SURFACE (priv->top_panel_right), -1, height);
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++  PhoshWayland *wl = phosh_wayland_get_default ();
++  guint32 top_layer = priv->locked ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY : ZWLR_LAYER_SHELL_V1_LAYER_TOP;
++  int past_seam = seam->x + seam->width;
++
++  priv->top_panel_right = PHOSH_DRAG_SURFACE (phosh_top_panel_new (
++                                                phosh_wayland_get_zwlr_layer_shell_v1 (wl),
++                                                phosh_wayland_get_zphoc_layer_shell_effects_v1 (wl),
++                                                monitor,
++                                                top_layer,
++                                                past_seam,
++                                                0,
++                                                1));
++  /* The far half is marked so a stylesheet can tell the two apart. Both
++   * bars carry the same clock and the same indicators, and side by side
++   * that reads as one bar drawn twice rather than as two halves; the port
++   * hides this one's contents and keeps it as a handle for its own shade. */
++  gtk_style_context_add_class (gtk_widget_get_style_context (GTK_WIDGET (priv->top_panel_right)),
++                               "phosh-far-half");
++  gtk_widget_set_visible (GTK_WIDGET (priv->top_panel_right), TRUE);
++
++  g_signal_connect_swapped (priv->top_panel_right,
++                            "activated",
++                            G_CALLBACK (on_top_panel_activated),
++                            self);
++  g_signal_connect_swapped (priv->top_panel_right,
++                            "notify::state",
++                            G_CALLBACK (on_top_panel_state_changed),
++                            self);
+ }
+ 
+ 
++/* The compositor sized the surfaces to the turned display while the old
++ * sheet's margins still held them wider: take that size now that they can */
+ static void
+-setup_primary_monitor_signal_handlers (PhoshShell *self)
++resize_layer_surfaces (gpointer unused)
+ {
+-  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++  g_autoptr (GList) toplevels = gtk_window_list_toplevels ();
+ 
+-  if (!priv->primary_monitor)
+-    return;
++  for (GList *l = toplevels; l; l = l->next) {
++    int width, height;
+ 
+-  g_signal_connect_swapped (priv->primary_monitor,
+-                            "notify::power-mode",
+-                            G_CALLBACK (on_primary_monitor_power_mode_changed),
+-                            self);
++    if (!PHOSH_IS_LAYER_SURFACE (l->data) || !gtk_widget_get_mapped (GTK_WIDGET (l->data)))
++      continue;
+ 
+-  g_signal_connect_object (priv->primary_monitor, "configured",
+-                           G_CALLBACK (on_primary_monitor_configured),
+-                           self,
+-                           G_CONNECT_SWAPPED);
+-
+-  if (phosh_monitor_is_configured (priv->primary_monitor))
+-    on_primary_monitor_configured (self, priv->primary_monitor);
++    width = phosh_layer_surface_get_configured_width (l->data);
++    height = phosh_layer_surface_get_configured_height (l->data);
++    if (width > 0 && height > 0)
++      gtk_window_resize (GTK_WINDOW (l->data), width, height);
++  }
+ }
+ 
+ 
+ static void
+-panels_create (PhoshShell *self)
++top_panels_create (PhoshShell *self, PhoshMonitor *monitor)
+ {
+   PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
+   PhoshWayland *wl = phosh_wayland_get_default ();
+-  PhoshMonitor *monitor;
+-  PhoshAppGrid *app_grid;
+-  guint32 top_layer;
++  guint32 top_layer = priv->locked ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY : ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+   GdkRectangle seam;
+ 
+-  monitor = phosh_shell_get_primary_monitor (self);
+-  g_return_if_fail (monitor);
+-
+-  top_layer = priv->locked ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY : ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+-
+   /* Top panel. A display with a seam - a cutout running its whole height,
+    * which is what a hinge between two halves looks like - gets one panel per
+    * half, each with its own bar and its own shade, so that neither is cut in
+@@ -480,8 +491,6 @@ panels_create (PhoshShell *self)
+    * halves of the bar two physical pixels out of line, which is measured and
+    * not visible. */
+   if (phosh_layout_manager_get_seam (priv->layout_manager, &seam)) {
+-    int past_seam = seam.x + seam.width;
+-
+     g_debug ("Seam at %d, %d wide: a top panel per half", seam.x, seam.width);
+     priv->top_panel = PHOSH_DRAG_SURFACE (phosh_top_panel_new (
+                                             phosh_wayland_get_zwlr_layer_shell_v1 (wl),
+@@ -491,21 +500,7 @@ panels_create (PhoshShell *self)
+                                             0,
+                                             monitor->logical.width - seam.x,
+                                             PHOSH_TOP_BAR_HEIGHT));
+-    priv->top_panel_right = PHOSH_DRAG_SURFACE (phosh_top_panel_new (
+-                                                  phosh_wayland_get_zwlr_layer_shell_v1 (wl),
+-                                                  phosh_wayland_get_zphoc_layer_shell_effects_v1 (wl),
+-                                                  monitor,
+-                                                  top_layer,
+-                                                  past_seam,
+-                                                  0,
+-                                                  1));
+-    /* The far half is marked so a stylesheet can tell the two apart. Both
+-     * bars carry the same clock and the same indicators, and side by side
+-     * that reads as one bar drawn twice rather than as two halves; the port
+-     * hides this one's contents and keeps it as a handle for its own shade. */
+-    gtk_style_context_add_class (gtk_widget_get_style_context (GTK_WIDGET (priv->top_panel_right)),
+-                                 "phosh-far-half");
+-    gtk_widget_set_visible (GTK_WIDGET (priv->top_panel_right), TRUE);
++    far_panel_create (self, monitor, &seam);
+   } else {
+     priv->top_panel = PHOSH_DRAG_SURFACE (phosh_top_panel_new (
+                                             phosh_wayland_get_zwlr_layer_shell_v1 (wl),
+@@ -518,12 +513,6 @@ panels_create (PhoshShell *self)
+   }
+   gtk_widget_set_visible (GTK_WIDGET (priv->top_panel), TRUE);
+ 
+-  /* Home is created after the top-panel so it honors its exclusive zone */
+-  priv->home = PHOSH_DRAG_SURFACE (phosh_home_new (phosh_wayland_get_zwlr_layer_shell_v1 (wl),
+-                                                   phosh_wayland_get_zphoc_layer_shell_effects_v1 (wl),
+-                                                   monitor));
+-  g_object_bind_property (self, "overview-visible", priv->home, "visible", G_BINDING_SYNC_CREATE);
+-
+   g_signal_connect_swapped (priv->top_panel,
+                             "activated",
+                             G_CALLBACK (on_top_panel_activated),
+@@ -533,18 +522,151 @@ panels_create (PhoshShell *self)
+                             "notify::state",
+                             G_CALLBACK (on_top_panel_state_changed),
+                             self);
++}
+ 
+-  if (priv->top_panel_right) {
+-    g_signal_connect_swapped (priv->top_panel_right,
+-                              "activated",
+-                              G_CALLBACK (on_top_panel_activated),
+-                              self);
+-    g_signal_connect_swapped (priv->top_panel_right,
+-                              "notify::state",
+-                              G_CALLBACK (on_top_panel_state_changed),
+-                              self);
++
++/*
++ * The stylesheet that keeps the shell's furniture off a seam is made of the
++ * margins of a display with its panels side by side. With them stacked those
++ * push everything past the display's edge: undo them, and keep what stands in
++ * the middle - the lock screen, the system dialogs - on one panel instead.
++ */
++static void
++phosh_shell_sync_stacked_css (PhoshShell *self)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++  g_autofree char *css = NULL;
++  GdkRectangle seam;
++  int lower;
++
++  if (!priv->stacked_css && !phosh_layout_manager_get_stacked_seam (priv->layout_manager, &seam))
++    return;
++
++  g_idle_add_once (resize_layer_surfaces, NULL);
++
++  if (priv->stacked_css) {
++    gtk_style_context_remove_provider_for_screen (gdk_screen_get_default (),
++                                                  GTK_STYLE_PROVIDER (priv->stacked_css));
++    g_clear_object (&priv->stacked_css);
+   }
+ 
++  if (!phosh_layout_manager_get_stacked_seam (priv->layout_manager, &seam))
++    return;
++
++  lower = seam.y + seam.height;
++  css = g_strdup_printf (
++    "#top-bar > :last-child { opacity: 1; }\n"
++    "phosh-lockscreen .p-large { min-width: 0; }\n"
++    "#phosh-lockscreen-clock, #phosh-lockscreen-date { margin-left: 0; min-width: 0; }\n"
++    "phosh-lockscreen scrolledwindow { margin-right: 0; }\n"
++    ".phosh-lockscreen-arrow { margin-left: 0; }\n"
++    ".phosh-lockscreen-unlocker { margin-left: 0; margin-top: %dpx; }\n"
++    "phosh-lockscreen deck > box > box > label.dim-label { margin-left: 0; }\n"
++    ".phosh-system-modal-dialog { margin-right: 0; margin-bottom: %dpx; }\n"
++    "#home-bar, .phosh-search-bar, #phosh-filter-adaptive-btn { margin-left: 0; }\n"
++    "phosh-app-grid-button, phosh-app-grid-folder-button { min-width: 0; }\n",
++    lower, lower);
++
++  priv->stacked_css = gtk_css_provider_new ();
++  gtk_css_provider_load_from_data (priv->stacked_css, css, -1, NULL);
++  gtk_style_context_add_provider_for_screen (gdk_screen_get_default (),
++                                             GTK_STYLE_PROVIDER (priv->stacked_css),
++                                             GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
++}
++
++
++/* A display with a seam was turned: a bar per half side by side, one bar over
++ * the upper panel when they are stacked */
++static void
++phosh_shell_sync_top_panels (PhoshShell *self, PhoshMonitor *monitor)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++  GdkRectangle seam;
++  gboolean has_seam;
++
++  phosh_shell_sync_stacked_css (self);
++
++  if (!priv->top_panel)
++    return;
++
++  has_seam = phosh_layout_manager_get_seam (priv->layout_manager, &seam);
++  if (has_seam == !!priv->top_panel_right)
++    return;
++
++  /* Both bars are made anew, in the order they are at startup: the zones of
++   * bars on the same edge add up in that order, and a far bar made after the
++   * near one is pushed down by the whole of it. Home stays. */
++  g_debug ("Display turned, seam: %d: recreating the top panels", has_seam);
++  g_clear_pointer (&priv->top_panel_right, phosh_cp_widget_destroy);
++  g_clear_pointer (&priv->top_panel, phosh_cp_widget_destroy);
++  top_panels_create (self, monitor);
++}
++
++
++static void
++on_primary_monitor_configured (PhoshShell *self, PhoshMonitor *monitor)
++{
++  PhoshShellPrivate *priv;
++  int height;
++
++  g_return_if_fail (PHOSH_IS_SHELL (self));
++  g_return_if_fail (PHOSH_IS_MONITOR (monitor));
++  priv = phosh_shell_get_instance_private (self);
++
++  phosh_shell_sync_top_panels (self, monitor);
++
++  phosh_shell_get_area (self, NULL, &height);
++  phosh_layer_surface_set_size (PHOSH_LAYER_SURFACE (priv->top_panel), -1, height);
++  /* The far half is a panel like any other and needs the same height. A
++   * shade is as tall as the surface it unfolds inside; left at the bar's own
++   * height, that one opened a finger's width and stopped there. */
++  if (priv->top_panel_right)
++    phosh_layer_surface_set_size (PHOSH_LAYER_SURFACE (priv->top_panel_right), -1, height);
++}
++
++
++static void
++setup_primary_monitor_signal_handlers (PhoshShell *self)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++
++  if (!priv->primary_monitor)
++    return;
++
++  g_signal_connect_swapped (priv->primary_monitor,
++                            "notify::power-mode",
++                            G_CALLBACK (on_primary_monitor_power_mode_changed),
++                            self);
++
++  g_signal_connect_object (priv->primary_monitor, "configured",
++                           G_CALLBACK (on_primary_monitor_configured),
++                           self,
++                           G_CONNECT_SWAPPED);
++
++  if (phosh_monitor_is_configured (priv->primary_monitor))
++    on_primary_monitor_configured (self, priv->primary_monitor);
++}
++
++
++static void
++panels_create (PhoshShell *self)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++  PhoshWayland *wl = phosh_wayland_get_default ();
++  PhoshMonitor *monitor;
++  PhoshAppGrid *app_grid;
++
++  monitor = phosh_shell_get_primary_monitor (self);
++  g_return_if_fail (monitor);
++
++  top_panels_create (self, monitor);
++
++  /* Home is created after the top-panel so it honors its exclusive zone */
++  priv->home = PHOSH_DRAG_SURFACE (phosh_home_new (phosh_wayland_get_zwlr_layer_shell_v1 (wl),
++                                                   phosh_wayland_get_zphoc_layer_shell_effects_v1 (wl),
++                                                   monitor));
++  g_object_bind_property (self, "overview-visible", priv->home, "visible", G_BINDING_SYNC_CREATE);
++
+   g_signal_connect_swapped (priv->home,
+                             "notify::state",
+                             G_CALLBACK (on_home_state_changed),
+-- 
+2.43.0
+

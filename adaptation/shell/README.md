@@ -165,6 +165,12 @@ installed only beside that version (see "Installing" below). On Droidian 102:
   or unfolded, whatever margins the client sends with its others
 - 0018 the panels windows stand on are said to the shell (phosh_private
   version 8, `panels_taken`)
+- 0019 turned a quarter, the panels are stacked: a window has the upper or
+  the lower one, and stays on the physical panel it was on
+- 0020 fullscreen is one panel; `fullscreen-span = true` in the output's
+  section of `phoc.ini` gives it both
+- 0021 a window is scaled by the size it answered with, not by the one it
+  had before a resize
 
 **phosh** (`phosh-patches-0.55/`, on droidian/phosh `group/next/phosh-0.55`,
 bee1861):
@@ -183,9 +189,17 @@ bee1861):
 - 0011 the launch position is on the output, wherever the grid's window
   starts
 - 0012 the free panel beside a window is a desktop - see below
+- 0013 the phone volume bar's template names the class that exists
+- 0014, 0016 the display can be turned: one bar and one shade with the
+  panels stacked, the lock screen and the dialogs on one of them, and the
+  layout for two halves again when turned back
+- 0015 a home that is destroyed stops listening for taken panels
+- 0017 the lock screen's call page has a name, so `gtk.css` keeps a call on
+  a locked phone off the hinge
 
 **The keyboard** (`osk-patches-stevia/`, on droidian's phosh-osk-stevia
-`group/next/phosh-0.55`, cfcbe7a): see below.
+`group/next/phosh-0.55`, cfcbe7a): see below. 0004 follows the display when it
+is turned.
 
 `phosh-patches/` and `osk-patches/` are the sets for Droidian 101 (phosh
 0.49, phosh-osk-stub), kept for reference; 0.21 builds for 102 only.

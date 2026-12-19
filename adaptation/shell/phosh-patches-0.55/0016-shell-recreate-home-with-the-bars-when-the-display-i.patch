@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:33:11 -0500
+Subject: [PATCH 16/17] shell: recreate home with the bars when the display is
+ turned
+
+---
+ src/home.c  |  7 +++++++
+ src/shell.c | 34 ++++++++++++++++++++++++++--------
+ 2 files changed, 33 insertions(+), 8 deletions(-)
+
+diff --git a/src/home.c b/src/home.c
+index 98b7595..edc2a4a 100644
+--- a/src/home.c
++++ b/src/home.c
+@@ -486,6 +486,9 @@ phosh_home_sync_panels (PhoshHome *self)
+ }
+ 
+ 
++/* The panels the compositor last said are taken, for a home made later */
++static guint last_panels_taken;
++
+ static void
+ on_panels_taken (void *data, struct phosh_private *phosh_private, uint32_t panels)
+ {
+@@ -493,6 +496,7 @@ on_panels_taken (void *data, struct phosh_private *phosh_private, uint32_t panel
+   gboolean was_one, is_one = panels == 1 || panels == 2;
+   guint was;
+ 
++  last_panels_taken = panels;
+   /* between two homes */
+   if (!self)
+     return;
+@@ -1154,6 +1158,9 @@ phosh_home_constructed (GObject *object)
+       if (phosh_private_add_listener (phosh_private, &phosh_private_listener, self))
+         phosh_private_set_user_data (phosh_private, self);
+       self->follows_panels = TRUE;
++      /* told on changes only, and this home may not be the first */
++      self->panels_taken = last_panels_taken;
++      self->desktop_wanted = last_panels_taken == 1 || last_panels_taken == 2;
+     }
+   }
+ }
+diff --git a/src/shell.c b/src/shell.c
+index ac7def5..2e1a676 100644
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -525,6 +525,9 @@ top_panels_create (PhoshShell *self, PhoshMonitor *monitor)
+ }
+ 
+ 
++static void panels_create (PhoshShell *self);
++static void panels_dispose (PhoshShell *self);
++
+ /*
+  * The stylesheet that keeps the shell's furniture off a seam is made of the
+  * margins of a display with its panels side by side. With them stacked those
+@@ -575,6 +578,15 @@ phosh_shell_sync_stacked_css (PhoshShell *self)
+ }
+ 
+ 
++/* Its surface can be unfolded from its first configure on, not before */
++static void
++on_new_home_configured (PhoshHome *home)
++{
++  g_signal_handlers_disconnect_by_func (home, on_new_home_configured, NULL);
++  phosh_home_set_state (home, PHOSH_HOME_STATE_UNFOLDED);
++}
++
++
+ /* A display with a seam was turned: a bar per half side by side, one bar over
+  * the upper panel when they are stacked */
+ static void
+@@ -582,7 +594,7 @@ phosh_shell_sync_top_panels (PhoshShell *self, PhoshMonitor *monitor)
+ {
+   PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
+   GdkRectangle seam;
+-  gboolean has_seam;
++  gboolean has_seam, reopen;
+ 
+   phosh_shell_sync_stacked_css (self);
+ 
+@@ -593,13 +605,19 @@ phosh_shell_sync_top_panels (PhoshShell *self, PhoshMonitor *monitor)
+   if (has_seam == !!priv->top_panel_right)
+     return;
+ 
+-  /* Both bars are made anew, in the order they are at startup: the zones of
+-   * bars on the same edge add up in that order, and a far bar made after the
+-   * near one is pushed down by the whole of it. Home stays. */
+-  g_debug ("Display turned, seam: %d: recreating the top panels", has_seam);
+-  g_clear_pointer (&priv->top_panel_right, phosh_cp_widget_destroy);
+-  g_clear_pointer (&priv->top_panel, phosh_cp_widget_destroy);
+-  top_panels_create (self, monitor);
++  /* All made anew, in the order they are at startup: surfaces on one edge are
++   * placed in the order they were made. A far bar made after the near one is
++   * pushed down by the whole of it, and home made before the bars takes their
++   * place and covers them. */
++  g_debug ("Display turned, seam: %d: recreating the panels", has_seam);
++  reopen = priv->home && phosh_home_get_state (PHOSH_HOME (priv->home)) == PHOSH_HOME_STATE_UNFOLDED &&
++    !gtk_style_context_has_class (gtk_widget_get_style_context (GTK_WIDGET (priv->home)), "p-one-panel");
++  panels_dispose (self);
++  panels_create (self);
++  /* Open over the whole display it stays so; beside a window it is the
++   * compositor's word that brings it back */
++  if (reopen)
++    g_signal_connect_after (priv->home, "configured", G_CALLBACK (on_new_home_configured), NULL);
+ }
+ 
+ 
+-- 
+2.43.0
+
