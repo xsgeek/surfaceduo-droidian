@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 11:22:38 -0500
+Subject: [PATCH] osk: half of the lower panel when the panels are stacked
+
+Turned while hidden, the keyboard kept the size it was created with: one
+panel's width and four 60 px rows, pushed to the right edge. Keep the new
+size for when it is shown, and in portrait give the keys half of the lower
+panel's height. Side by side nothing changes.
+---
+ src/phosh-osk-stevia.c | 58 +++++++++++++++++++++++++++++-------------
+ 1 file changed, 40 insertions(+), 18 deletions(-)
+
+diff --git a/src/phosh-osk-stevia.c b/src/phosh-osk-stevia.c
+index 2e54dd7..71de1b5 100644
+--- a/src/phosh-osk-stevia.c
++++ b/src/phosh-osk-stevia.c
+@@ -329,25 +329,46 @@ panel_width_for_seam (void)
+   return (geom.width - (int) (seam * geom.width + 0.5)) / 2;
+ }
+ 
++/* The height of the key area on a display with a seam: four fixed rows side by
++ * side, half of the lower panel when the panels are stacked. That panel is the
++ * keyboard's own there, so the keys can be as tall as a thumb likes. */
++static guint
++keys_height_for_seam (void)
++{
++  GdkMonitor *monitor = gdk_display_get_monitor (gdk_display_get_default (), 0);
++  GdkRectangle geom;
++
++  if (!monitor || panel_width_for_seam ())
++    return SFDUO_KEY_ROW * 4;
++
++  gdk_monitor_get_geometry (monitor, &geom);
++  return (geom.height - (int) (read_seam () * geom.height + 0.5)) / 4;
++}
++
+ /* The display was turned: one panel wide side by side, the whole width of the
+- * lower panel when they are stacked */
++ * lower panel when they are stacked. A hidden keyboard has no layer surface:
++ * the properties are kept and used when it is shown. */
+ static void
+ on_monitor_geometry_changed (PhoshLayerSurface *surface)
+ {
+   struct zwlr_layer_surface_v1 *layer_surface = phosh_layer_surface_get_layer_surface (surface);
+   int panel = panel_width_for_seam ();
+-
+-  if (!layer_surface)
+-    return;
+-
+-  g_debug ("Display turned: keyboard %d px wide", panel);
+-  zwlr_layer_surface_v1_set_anchor (layer_surface,
+-                                    ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+-                                    ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT |
+-                                    (panel ? 0 : ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT));
+-  g_object_set (surface, "width", panel, NULL);
+-  phosh_layer_surface_set_size (surface, panel, -1);
+-  phosh_layer_surface_wl_surface_commit (surface);
++  guint height = keys_height_for_seam ();
++  guint anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
++    ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT |
++    (panel ? 0 : ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
++
++  g_debug ("Display turned: keyboard %d px wide, keys %u px high", panel, height);
++  if (layer_surface)
++    zwlr_layer_surface_v1_set_anchor (layer_surface, anchor);
++  g_object_set (surface,
++                "anchor", anchor,
++                "width", panel,
++                "height", height,
++                "min-height", height,
++                NULL);
++  if (layer_surface)
++    phosh_layer_surface_wl_surface_commit (surface);
+ }
+ 
+ 
+@@ -382,15 +403,16 @@ create_input_surface (PosApp *self)
+ 
+   force_completion = !!(_debug_flags & POS_DEBUG_FLAG_FORCE_COMPLETEION);
+   panel = panel_width_for_seam ();
+-  if (panel) {
++  if (seam_configured ()) {
+     /* One panel wide, and its own height: the size manager scales the
+      * keyboard to a physical height for the whole display - 45 mm on the
+      * Surface Duo's 114 mm, 355 px, rows of 88 px on a panel 675 px wide.
+      * The output scale is chosen for the whole display too (2, where 2.5 is
+      * the panels' density), so 50 px rows come out a fifth lower than a
+-     * thumb wants and 60 puts them back: four rows of 60. */
+-    height = SFDUO_KEY_ROW * 4;
+-    g_debug ("Two-panel display: keyboard on the right panel, %d px wide, %u px high",
++     * thumb wants and 60 puts them back: four rows of 60.
++     * Stacked, the keyboard has the lower panel to itself and takes half. */
++    height = keys_height_for_seam ();
++    g_debug ("Two-panel display: keyboard %d px wide (0: all of it), keys %u px high",
+              panel, height);
+   }
+   self->input_surface = g_object_new (POS_TYPE_INPUT_SURFACE,
+@@ -440,7 +462,7 @@ create_input_surface (PosApp *self)
+                                NULL,
+                                self,
+                                NULL);
+-  if (!panel) {
++  if (!seam_configured ()) {
+     g_object_bind_property (self->size_manager,
+                             "height",
+                             self->input_surface,
+-- 
+2.43.0
+

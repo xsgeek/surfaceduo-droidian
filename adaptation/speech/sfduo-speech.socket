@@ -1,0 +1,8 @@
+[Unit]
+Description=Offline dictation for the on-screen keyboard
+
+[Socket]
+ListenStream=127.0.0.1:2700
+
+[Install]
+WantedBy=sockets.target

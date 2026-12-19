@@ -1,0 +1,311 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 11:36:57 -0500
+Subject: [PATCH] completion-bar, input-surface: the speech input button
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Guido Günther's commits b4a314e and c51c970 of stevia 0.59.0, fitted to 0.55.
+---
+ src/pos-completion-bar.c | 59 ++++++++++++++++++++++++-
+ src/pos-input-surface.c  | 93 ++++++++++++++++++++++++++++++++++++++++
+ src/ui/completion-bar.ui | 13 ++++++
+ 3 files changed, 164 insertions(+), 1 deletion(-)
+
+diff --git a/src/pos-completion-bar.c b/src/pos-completion-bar.c
+index ca3d942..d959c81 100644
+--- a/src/pos-completion-bar.c
++++ b/src/pos-completion-bar.c
+@@ -1,7 +1,7 @@
+ /*
+  * Copyright (C) 2022 Purism SPC
+  *               2023-2024 The Phosh Developers
+- *               2025 Phosh.mobi e.V.
++ *               2025-2026 Phosh.mobi e.V.
+  *
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  *
+@@ -18,10 +18,14 @@
+ enum {
+   PROP_0,
+   PROP_MODE_NAME,
++  PROP_SPEECH_INPUT_VISIBLE,
+   PROP_LAST_PROP
+ };
+ static GParamSpec *props[PROP_LAST_PROP];
+ 
++#define SPEECH_INPUT_ENABLED_ICON "audio-input-microphone-symbolic"
++#define SPEECH_INPUT_DISABLED_ICON "microphone-disabled-symbolic"
++
+ enum {
+   SELECTED,
+   MODE_PRESSED,
+@@ -41,6 +45,10 @@ struct _PosCompletionBar {
+   PosCompletionsBox *completions_box;
+   GtkScrolledWindow *scrolled_window;
+ 
++  GtkToggleButton   *speech_input_button;
++  GtkImage          *speech_input_icon;
++  gboolean           speech_input_visible;
++
+   char * mode_name;
+ };
+ G_DEFINE_TYPE (PosCompletionBar, pos_completion_bar, GTK_TYPE_BOX)
+@@ -56,6 +64,32 @@ set_mode_name (PosCompletionBar *self, const char *mode_name)
+ }
+ 
+ 
++static void
++set_speech_input_visible (PosCompletionBar *self, gboolean visible)
++{
++  if (self->speech_input_visible == visible)
++    return;
++
++  self->speech_input_visible = visible;
++  g_object_notify_by_pspec (G_OBJECT (self), props[PROP_SPEECH_INPUT_VISIBLE]);
++}
++
++
++static gboolean
++transform_active_to_icon_name (GBinding     *binding,
++                               const GValue *from_value,
++                               GValue       *to_value,
++                               gpointer      user_data)
++{
++  gboolean active = g_value_get_boolean (from_value);
++  const char *icon_name;
++
++  icon_name = active ? SPEECH_INPUT_ENABLED_ICON : SPEECH_INPUT_DISABLED_ICON;
++  g_value_set_string (to_value, icon_name);
++  return TRUE;
++}
++
++
+ static void
+ pos_completion_bar_set_property (GObject      *object,
+                                  guint         property_id,
+@@ -68,6 +102,9 @@ pos_completion_bar_set_property (GObject      *object,
+   case PROP_MODE_NAME:
+     set_mode_name (self, g_value_get_string (value));
+     break;
++  case PROP_SPEECH_INPUT_VISIBLE:
++    set_speech_input_visible (self, g_value_get_boolean (value));
++    break;
+   default:
+     G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
+     break;
+@@ -87,6 +124,9 @@ pos_completion_bar_get_property (GObject    *object,
+   case PROP_MODE_NAME:
+     g_value_set_string (value, self->mode_name);
+     break;
++  case PROP_SPEECH_INPUT_VISIBLE:
++    g_value_set_boolean (value, self->speech_input_visible);
++    break;
+   default:
+     G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
+     break;
+@@ -142,6 +182,15 @@ pos_completion_bar_class_init (PosCompletionBarClass *klass)
+     g_param_spec_string ("mode-name", "", "",
+                          NULL,
+                          G_PARAM_READWRITE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
++  /**
++   * PosCompletionBar:speech-input-visible:
++   *
++   * Whether the button to toggle speech input should be shown
++   */
++  props[PROP_SPEECH_INPUT_VISIBLE] =
++    g_param_spec_boolean ("speech-input-visible", "", "",
++                          FALSE,
++                          G_PARAM_READWRITE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
+ 
+   g_object_class_install_properties (object_class, PROP_LAST_PROP, props);
+ 
+@@ -166,6 +215,8 @@ pos_completion_bar_class_init (PosCompletionBarClass *klass)
+                                                "/mobi/phosh/stevia/ui/completion-bar.ui");
+   gtk_widget_class_bind_template_child (widget_class, PosCompletionBar, completions_box);
+   gtk_widget_class_bind_template_child (widget_class, PosCompletionBar, scrolled_window);
++  gtk_widget_class_bind_template_child (widget_class, PosCompletionBar, speech_input_button);
++  gtk_widget_class_bind_template_child (widget_class, PosCompletionBar, speech_input_icon);
+ 
+   gtk_widget_class_bind_template_callback (widget_class, on_completion_selected);
+   gtk_widget_class_bind_template_callback (widget_class, on_mode_button_clicked);
+@@ -178,6 +229,12 @@ static void
+ pos_completion_bar_init (PosCompletionBar *self)
+ {
+   gtk_widget_init_template (GTK_WIDGET (self));
++
++  g_object_bind_property_full (self->speech_input_button, "active",
++                               self->speech_input_icon, "icon-name",
++                               G_BINDING_SYNC_CREATE,
++                               transform_active_to_icon_name,
++                               NULL, NULL, NULL);
+ }
+ 
+ 
+diff --git a/src/pos-input-surface.c b/src/pos-input-surface.c
+index 8db6e94..2aa5781 100644
+--- a/src/pos-input-surface.c
++++ b/src/pos-input-surface.c
+@@ -26,6 +26,7 @@
+ #include "pos-osk-widget.h"
+ #include "pos-settings-panel.h"
+ #include "pos-shortcuts-bar.h"
++#include "pos-speech-input.h"
+ #include "pos-style-manager.h"
+ #include "pos-vk-driver.h"
+ #include "pos-vk-driver.h"
+@@ -157,6 +158,9 @@ struct _PosInputSurface {
+   /* Clipboard */
+   PosClipboardManager    *clipboard_manager;
+ 
++  /* Speech Input */
++  PosSpeechInput             *speech_input;
++
+   /* Swipe gesture */
+   GtkGesture              *swipe_down;
+ 
+@@ -1642,6 +1646,7 @@ pos_input_surface_finalize (GObject *object)
+   g_clear_handle_id (&self->animation.tick_id, g_source_remove);
+   g_clear_handle_id (&self->bs_repeat_id, g_source_remove);
+ 
++  g_clear_object (&self->speech_input);
+   g_clear_object (&self->logind_session);
+   g_clear_object (&self->keyboard_driver);
+   g_clear_object (&self->input_method);
+@@ -2199,6 +2204,69 @@ on_completion_mode_changed (PosInputSurface *self, const char *key, GSettings *s
+ }
+ 
+ 
++static void
++speech_input_change_state (GSimpleAction *action, GVariant *state, gpointer user_data)
++{
++  PosInputSurface *self = POS_INPUT_SURFACE (user_data);
++
++  pos_speech_input_set_enabled (self->speech_input, g_variant_get_boolean (state));
++  g_simple_action_set_state (action, state);
++}
++
++/* Don't keep recording when the user can't access the speech input toggle */
++static void
++on_speech_input_usable_changed (PosInputSurface *self)
++{
++  if (self->surface_visible && pos_input_surface_is_completer_active (self))
++    return;
++
++  g_action_group_change_action_state (G_ACTION_GROUP (self),
++                                      "speech-input",
++                                      g_variant_new_boolean (FALSE));
++}
++
++/* Pick up a speech recognition server that was started after us */
++static void
++on_speech_input_surface_visible_changed (PosInputSurface *self)
++{
++  if (self->surface_visible)
++    pos_speech_input_connect (self->speech_input);
++}
++
++
++static void
++on_speech_input_text (PosInputSurface *self, const char *text)
++{
++  g_assert (POS_IS_INPUT_SURFACE (self));
++
++  /* TODO: fall back to vk-driver */
++  if (pos_input_surface_is_completion_mode (self) == FALSE)
++    return;
++
++  pos_input_method_send_string (self->input_method, text, TRUE);
++  /* TODO: Handle punctuation */
++  pos_input_method_send_string (self->input_method, " ", TRUE);
++}
++
++
++static void
++on_speech_input_partial (PosInputSurface *self, const char *text)
++{
++  int pos;
++
++  g_assert (POS_IS_INPUT_SURFACE (self));
++
++  if (gm_str_is_null_or_empty (text))
++    return;
++
++  if (pos_input_surface_is_completion_mode (self) == FALSE)
++    return;
++
++  pos = strlen (text);
++  pos_input_method_send_preedit (self->input_method, text, pos, pos, TRUE);
++}
++
++
+ static gboolean
+ surface_height_to_clamp (GBinding     *binding,
+                          const GValue *from_value,
+@@ -2225,6 +2293,7 @@ static GActionEntry entries[] =
+   { .name = "select-layout", .parameter_type = "s", .state = "\"terminal\"",
+     .change_state = select_layout_change_state },
+   { .name = "menu", .parameter_type = "(ii)", .activate = menu_activated },
++  { .name = "speech-input", .state = "false", .change_state = speech_input_change_state },
+ };
+ 
+ 
+@@ -2307,6 +2376,30 @@ pos_input_surface_init (PosInputSurface *self)
+                                NULL,
+                                NULL,
+                                NULL);
++
++  self->speech_input = pos_speech_input_new ();
++  g_object_connect (self->speech_input,
++                    "swapped-object-signal::text", on_speech_input_text, self,
++                    "swapped-object-signal::partial", on_speech_input_partial, self,
++                    NULL);
++
++  /* Speech input */
++  g_object_bind_property (self->speech_input,
++                          "present",
++                          self->completion_bar,
++                          "speech-input-visible",
++                          G_BINDING_SYNC_CREATE);
++  g_object_connect (self,
++                    "signal::notify::surface-visible",
++                    on_speech_input_surface_visible_changed,
++                    NULL,
++                    "signal::notify::surface-visible",
++                    on_speech_input_usable_changed,
++                    NULL,
++                    "signal::notify::completer-active",
++                    on_speech_input_usable_changed,
++                    NULL,
++                    NULL);
+ }
+ 
+ 
+diff --git a/src/ui/completion-bar.ui b/src/ui/completion-bar.ui
+index 592ba79..a9dc487 100644
+--- a/src/ui/completion-bar.ui
++++ b/src/ui/completion-bar.ui
+@@ -17,6 +17,19 @@
+         </child>
+       </object>
+     </child>
++    <child>
++      <object class="GtkToggleButton" id="speech_input_button">
++        <property name="halign">start</property>
++        <property name="visible" bind-source="PosCompletionBar" bind-property="speech-input-visible" bind-flags="sync-create"/>
++        <property name="action-name">win.speech-input</property>
++        <child>
++          <object class="GtkImage" id="speech_input_icon">
++            <property name="visible">1</property>
++            <property name="icon-name">audio-input-microphone-symbolic</property>
++          </object>
++        </child>
++      </object>
++    </child>
+     <child>
+       <object class="GtkScrolledWindow" id="scrolled_window">
+         <property name="visible">1</property>
+-- 
+2.43.0
+

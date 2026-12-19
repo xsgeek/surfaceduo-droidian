@@ -1,0 +1,50 @@
+#!/usr/bin/python3
+"""Protocol test of sfduo-speech with the fake recogniser. Usage: test-speech"""
+import base64, json, os, socket, struct, subprocess, sys, time
+H = os.path.dirname(os.path.abspath(__file__)); bad = 0; kids = []
+srv = subprocess.Popen([sys.executable, H + "/sfduo-speech"], env=dict(os.environ, SFDUO_SPEECH_ENGINE="fake", SFDUO_SPEECH_IDLE="1"))
+def check(name, ok):
+    global bad; bad += not ok; print("PASS" if ok else "FAIL", name)
+def connect(extra=""):
+    for _ in range(100):
+        try: s = socket.create_connection(("127.0.0.1", 2700), 5); break
+        except OSError: time.sleep(.05)
+    s.sendall(("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n" + extra + "\r\n").encode())
+    f = s.makefile("rb"); st = f.readline(); hd = b""
+    while (l := f.readline()) not in (b"\r\n", b""): hd += l
+    return s, f, st, hd
+def refused():
+    try: return connect()[2] == b""
+    except ConnectionError: return True
+def send(s, op, d, fin=True, mask=True):
+    n = len(d); k = os.urandom(4); s.sendall(bytes([(128 if fin else 0) | op]) + (bytes([(128 if mask else 0) | n]) if n < 126 else bytes([254]) + struct.pack(">H", n)) + (k + bytes(b ^ k[i % 4] for i, b in enumerate(d)) if mask else d))
+def recv(f):
+    h = f.read(2)
+    if len(h) < 2: return None, b""
+    n = h[1] & 127
+    if n == 126: n, = struct.unpack(">H", f.read(2))
+    return h[0] & 15, f.read(n)
+def children(): return subprocess.run(["pgrep", "-P", str(srv.pid)], capture_output=True, text=True).stdout.split()
+try:
+    s, f, st, hd = connect(); check("handshake", b"101" in st and b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in hd)
+    check("no recogniser before audio", not children())
+    send(s, 1, b'{ "config" : { "sample_rate" : 16000 } }')
+    for _ in range(8): send(s, 2, bytes(4000)); last = recv(f)
+    check("partial", json.loads(last[1]) == {"partial": "this is"}); check("recogniser running", len(children()) == 1)
+    send(s, 1, b'{"reset" : 1}'); r = json.loads(recv(f)[1]); check("result", [w["word"] for w in r["result"]] == ["this", "is"] and "start" in r["result"][0])
+    send(s, 2, bytes(2000), fin=False); send(s, 9, b"hi"); check("ping", recv(f) == (10, b"hi")); send(s, 0, bytes(14000)); check("fragments, second dictation", json.loads(recv(f)[1]) == {"partial": "this"})
+    time.sleep(1.6); check("recogniser gone when idle", not children())
+    send(s, 1, b'{"reset" : 1}'); send(s, 2, bytes(16000)); check("starts again", json.loads(recv(f)[1]) == {"partial": "this"})
+    for c in children(): os.kill(int(c), 9)
+    time.sleep(.3); recv(f); send(s, 2, bytes(16000)); check("survives a dead recogniser", json.loads(recv(f)[1]) == {"partial": "this"})
+    send(s, 8, b"\x03\xe8"); check("close", recv(f)[0] == 8); time.sleep(.3); check("recogniser gone with the client", not children())
+    check("web page refused", b"403" in connect("Origin: https://example.com\r\n")[2])
+    s, f, *_ = connect(); send(s, 1, b"{}", mask=False); check("unmasked frame drops the client", recv(f)[0] is None)
+    s, f, *_ = connect(); send(s, 1, b"not json"); check("bad text drops the client", recv(f)[0] is None)
+    s, f, *_ = connect(); s.sendall(b"\x82\xff" + struct.pack(">Q", 1 << 40) + b"1234"); check("huge frame drops the client", recv(f)[0] is None)
+    k = [connect() for _ in range(3)]; check("fourth client refused", refused()); [x[0].shutdown(socket.SHUT_RDWR) for x in k]; [recv(x[1]) for x in k]; time.sleep(.2)
+    k = connect(); check("serves again afterwards", b"101" in k[2]); k[0].shutdown(socket.SHUT_RDWR)
+    check("loopback only", subprocess.run("ss -ltnH 'sport = :2700'", shell=True, capture_output=True, text=True).stdout.split()[3] == "127.0.0.1:2700")
+    s, f, *_ = connect(); send(s, 2, bytes(16000)); recv(f); kids = children()
+finally: srv.terminate(); check("clean end with a client", srv.wait(5) == 0); time.sleep(.3); check("no recogniser left", kids and not any(os.path.exists("/proc/" + c) for c in kids))
+print("FAILED" if bad else "ALL_PASS"); sys.exit(bad > 0)

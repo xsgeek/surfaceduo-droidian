@@ -1,0 +1,11 @@
+[Unit]
+Description=Offline dictation for the on-screen keyboard
+Requires=sfduo-speech.socket
+
+[Service]
+ExecStart=/usr/lib/sfduo/speech/sfduo-speech
+NoNewPrivileges=yes
+# The listening socket is handed over by systemd. The service cannot open one of
+# its own to any network, so what is said cannot leave the phone from here.
+# (No options that need mount or network namespaces: they hang on this kernel.)
+RestrictAddressFamilies=AF_UNIX

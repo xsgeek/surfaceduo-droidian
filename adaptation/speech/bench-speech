@@ -1,0 +1,61 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Speed, memory and word errors of one recogniser, run as sfduo-speech runs it.
+
+bench-speech CLIPS   CLIPS has NAME.wav (16 kHz mono, 16 bit) and NAME.txt (what is said)
+SFDUO_SPEECH_ENGINE and SFDUO_SPEECH_DATA choose the recogniser, as for the service.
+"""
+import json, os, re, resource, struct, subprocess, sys, time, wave
+from pathlib import Path
+
+
+def words(s):
+    return re.findall(r"[a-z0-9']+", s.lower())
+
+
+def errors(a, b):
+    d = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        last, d[0] = d[0], i
+        for j, y in enumerate(b, 1):
+            last, d[j] = d[j], min(d[j] + 1, d[j - 1] + 1, last + (x != y))
+    return d[-1]
+
+
+engine = os.environ.get("SFDUO_SPEECH_ENGINE", "vosk")
+service = Path(__file__).resolve().with_name("sfduo-speech")
+t0 = time.monotonic()
+p = subprocess.Popen([sys.executable, service, "--recogniser", engine, "16000"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+
+def ask(kind, data=b""):
+    t = time.monotonic()
+    p.stdin.write(struct.pack("<cI", kind, len(data)) + data)
+    p.stdin.flush()
+    line = p.stdout.readline()
+    if not line:
+        sys.exit("the recogniser ended")
+    return json.loads(line), time.monotonic() - t
+
+
+ask(b"a", bytes(4000))
+print(f"engine {engine}: ready after {time.monotonic() - t0:.2f} s")
+ask(b"f")
+wrong = total = sound = work = 0
+for wav in sorted(Path(sys.argv[1]).glob("*.wav")):
+    with wave.open(str(wav)) as w:
+        assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (16000, 1, 2), wav
+        pcm = w.readframes(w.getnframes())
+    said, text, busy, worst = wav.with_suffix(".txt").read_text(), [], 0, 0
+    for i in range(0, len(pcm), 4000):
+        a, t = ask(b"a", pcm[i:i + 4000])
+        text.append(a.get("text", ""))
+        busy, worst = busy + t, max(worst, t)
+    a, end = ask(b"f")
+    text = " ".join(text + [a["text"]]).strip()
+    n, secs = errors(words(said), words(text)), len(pcm) / 32000
+    wrong, total, sound, work = wrong + n, total + len(words(said)), sound + secs, work + busy + end
+    print(f"{wav.stem}: {secs:.1f} s sound, {busy + end:.2f} s work, slowest piece {worst:.2f} s, after stop {end:.2f} s, {n} wrong\n  said  {' '.join(words(said))}\n  heard {text}")
+p.stdin.close()
+p.wait()
+print(f"TOTAL {engine}: {wrong}/{total} words wrong ({100 * wrong / total:.1f} %), {work / sound:.2f} s work per second of sound, peak memory {resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024} MB")

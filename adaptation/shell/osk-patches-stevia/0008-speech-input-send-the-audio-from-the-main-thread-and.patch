@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 11:36:57 -0500
+Subject: [PATCH] speech-input: send the audio from the main thread, and all of
+ it
+
+The samples arrive on GStreamer's thread, the websocket belongs to the main
+one: hand them over. The end of a recording goes through the same queue, after
+what was left in the buffer, so the last words are not cut off.
+---
+ src/pos-speech-input.c | 111 ++++++++++++++++++++++++++++-------------
+ 1 file changed, 76 insertions(+), 35 deletions(-)
+
+diff --git a/src/pos-speech-input.c b/src/pos-speech-input.c
+index d015bff..6e9b8d0 100644
+--- a/src/pos-speech-input.c
++++ b/src/pos-speech-input.c
+@@ -33,8 +33,6 @@
+ #define SAMPLE_RATE "16000"
+ #define VOSK_CHUNK_SIZE 4000
+ 
+-// #define VOSK_TRACE
+-
+ enum {
+   PROP_0,
+   PROP_PRESENT,
+@@ -80,39 +78,93 @@ vosk_websocket_send_text (PosSpeechInput *self, const char *str)
+ }
+ 
+ 
++typedef struct {
++  PosSpeechInput *self;
++  GBytes         *audio;   /* NULL: the recording ended */
++} PosSpeechChunk;
++
++
++static void
++speech_chunk_free (gpointer data)
++{
++  PosSpeechChunk *chunk = data;
++
++  g_clear_pointer (&chunk->audio, g_bytes_unref);
++  g_object_unref (chunk->self);
++  g_free (chunk);
++}
++
++
++static void
++send_buffered_audio (PosSpeechInput *self)
++{
++  if (self->buffer->len == 0)
++    return;
++
++  soup_websocket_connection_send_binary (self->conn, self->buffer->data, self->buffer->len);
++  g_byte_array_set_size (self->buffer, 0);
++}
++
++
++/* The connection belongs to the main thread, the samples come from another one */
++static gboolean
++on_speech_chunk (gpointer data)
++{
++  PosSpeechChunk *chunk = data;
++  PosSpeechInput *self = chunk->self;
++
++  /* Not connected or disposed meanwhile */
++  if (!self->conn || !self->buffer ||
++      soup_websocket_connection_get_state (self->conn) != SOUP_WEBSOCKET_STATE_OPEN)
++    return G_SOURCE_REMOVE;
++
++  if (chunk->audio) {
++    gsize size;
++    const guint8 *bytes = g_bytes_get_data (chunk->audio, &size);
++
++    g_byte_array_append (self->buffer, bytes, size);
++    if (self->buffer->len >= VOSK_CHUNK_SIZE)
++      send_buffered_audio (self);
++  } else {
++    /* The last words, then ask for the result. Keeps the connection open. */
++    send_buffered_audio (self);
++    vosk_websocket_send_text (self, "{\"reset\" : 1}");
++  }
++
++  return G_SOURCE_REMOVE;
++}
++
++
++/* One queue for audio and its end, so they arrive in order */
++static void
++queue_speech_chunk (PosSpeechInput *self, GBytes *audio)
++{
++  PosSpeechChunk *chunk = g_new0 (PosSpeechChunk, 1);
++
++  chunk->self = g_object_ref (self);
++  chunk->audio = audio;
++  g_idle_add_full (G_PRIORITY_DEFAULT, on_speech_chunk, chunk, speech_chunk_free);
++}
++
++
+ static GstFlowReturn
+ on_new_sample (GstAppSink *sink, gpointer user_data)
+ {
+   PosSpeechInput *self = POS_SPEECH_INPUT (user_data);
+   g_autoptr (GstSample) sample = gst_app_sink_pull_sample (sink);
+-  GstBuffer *buffer = gst_sample_get_buffer (sample);
++  GstBuffer *buffer;
+   GstMapInfo map;
+-  gboolean silence = FALSE;
+-
+-#ifdef VOSK_TRACE
+-  gsize size = gst_buffer_get_size (buffer);
+-  g_debug ("Received audio buffer: %lu bytes\n", size);
+ 
+-  GstCaps *caps = gst_sample_get_caps (sample);
+-  g_print ("caps: %s\n", gst_caps_to_string (caps));
+-#endif
++  if (!sample)
++    return GST_FLOW_EOS;
+ 
+-  if (!self->conn)
++  buffer = gst_sample_get_buffer (sample);
++  if (!buffer || !gst_buffer_map (buffer, &map, GST_MAP_READ))
+     return GST_FLOW_OK;
+ 
+-  gst_buffer_map (buffer, &map, GST_MAP_READ);
+-
+-  g_byte_array_append (self->buffer, map.data, map.size);
++  queue_speech_chunk (self, g_bytes_new (map.data, map.size));
+   gst_buffer_unmap (buffer, &map);
+ 
+-  if (self->buffer->len >= VOSK_CHUNK_SIZE && !silence) {
+-    soup_websocket_connection_send_binary (self->conn, self->buffer->data, self->buffer->len);
+-#ifdef VOSK_TRACE
+-    g_debug ("Sending buffer of %u bytes\n", self->buffer->len);
+-#endif
+-    g_byte_array_set_size (self->buffer, 0);
+-  }
+-
+   return GST_FLOW_OK;
+ }
+ 
+@@ -301,17 +353,6 @@ open_vosk_websocket (PosSpeechInput *self)
+ }
+ 
+ 
+-/* Ask the server for the result of what it has heard so far, keeps the connection open */
+-static void
+-flush_vosk_websocket (PosSpeechInput *self)
+-{
+-  if (!self->conn)
+-    return;
+-
+-  vosk_websocket_send_text (self, "{\"reset\" : 1}");
+-}
+-
+-
+ static gboolean
+ pos_speech_input_get_present (PosSpeechInput *self)
+ {
+@@ -475,7 +516,7 @@ pos_speech_input_set_enabled (PosSpeechInput *self, gboolean enable)
+   if (enable)
+     open_vosk_websocket (self);
+   else
+-    flush_vosk_websocket (self);
++    queue_speech_chunk (self, NULL);
+ 
+   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_ENABLED]);
+ }
+-- 
+2.43.0
+

@@ -204,7 +204,10 @@ bee1861):
 
 **The keyboard** (`osk-patches-stevia/`, on droidian's phosh-osk-stevia
 `group/next/phosh-0.55`, cfcbe7a): see below. 0004 follows the display when it
-is turned.
+is turned. 0005 does so while hidden too, and in portrait the keys take half of
+the lower panel's height. 0006 and 0007 bring the speech button of stevia 0.59,
+0008 sends its audio from the right thread; the service behind it is in
+`../speech`.
 
 `phosh-patches/` and `osk-patches/` are the sets for Droidian 101 (phosh
 0.49, phosh-osk-stub), kept for reference; 0.21 builds for 102 only.

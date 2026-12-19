@@ -1,0 +1,251 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Offline dictation for the on-screen keyboard.
+
+Stevia's speech button speaks vosk-server's WebSocket protocol to 127.0.0.1:2700:
+text {"config": {"sample_rate": N}}, binary 16 bit mono audio, text {"reset" : 1}.
+Back go {"partial": "..."} and {"result": [{"word", "start", "end"}], "text"}.
+
+This is that server, with nothing but Python's own library. The recogniser is a
+process of its own: started by the first audio, ended after a quiet while, so
+its memory is only taken while somebody dictates. Nothing said is logged or kept.
+"""
+import asyncio, base64, ctypes, hashlib, json, os, signal, socket, struct, subprocess, sys, tempfile, wave
+
+PORT = 2700
+DATA = os.environ.get("SFDUO_SPEECH_DATA", "/userdata/sfduo-speech")
+ENGINE = os.environ.get("SFDUO_SPEECH_ENGINE", "vosk")
+IDLE = float(os.environ.get("SFDUO_SPEECH_IDLE", "120"))  # seconds the model stays loaded
+MAX_FRAME = 1 << 20
+MAX_CLIENTS = 3
+
+
+def words_result(text, start=0.0, end=0.0):
+    return {"result": [{"word": w, "start": start, "end": end} for w in text.split()], "text": text}
+
+
+# ---- recognisers: run in the child ----
+
+class Vosk:
+    def __init__(self, rate):
+        v = self.v = ctypes.CDLL(os.path.join(DATA, "vosk", "libvosk.so"))
+        p, c, f, i = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_float, ctypes.c_int
+        for name, res, args in (("vosk_set_log_level", None, [i]), ("vosk_model_new", p, [c]),
+                                ("vosk_recognizer_new", p, [p, f]), ("vosk_recognizer_set_words", None, [p, i]),
+                                ("vosk_recognizer_accept_waveform", i, [p, c, i]), ("vosk_recognizer_result", c, [p]),
+                                ("vosk_recognizer_partial_result", c, [p]), ("vosk_recognizer_final_result", c, [p])):
+            fn = getattr(v, name)
+            fn.restype, fn.argtypes = res, args
+        v.vosk_set_log_level(-1)
+        self.model = v.vosk_model_new(os.path.join(DATA, "vosk", "model").encode())
+        if not self.model:
+            raise RuntimeError("no Vosk model")
+        self.rec = v.vosk_recognizer_new(self.model, rate)
+        v.vosk_recognizer_set_words(self.rec, 1)
+
+    def audio(self, data):
+        if self.v.vosk_recognizer_accept_waveform(self.rec, data, len(data)) > 0:
+            return json.loads(self.v.vosk_recognizer_result(self.rec))
+        return json.loads(self.v.vosk_recognizer_partial_result(self.rec))
+
+    def finish(self):
+        return json.loads(self.v.vosk_recognizer_final_result(self.rec))
+
+
+class Whisper:
+    """No words while speaking: all of it is recognised at the end."""
+
+    def __init__(self, rate):
+        self.rate, self.pcm = int(rate), bytearray()
+        self.model = os.path.join(DATA, "whisper", "model.bin")
+
+    def audio(self, data):
+        self.pcm += data
+        return {"partial": "…"}
+
+    def finish(self):
+        pcm, self.pcm = bytes(self.pcm), bytearray()
+        if len(pcm) < self.rate // 2:
+            return words_result("")
+        with tempfile.NamedTemporaryFile(suffix=".wav", dir="/dev/shm") as f:
+            with wave.open(f, "wb") as w:
+                w.setnchannels(1), w.setsampwidth(2), w.setframerate(self.rate), w.writeframes(pcm)
+            f.flush()
+            out = subprocess.run(["whisper-cli", "-m", self.model, "-f", f.name, "-nt", "-np", "-t", "4", "-l", "en"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout.decode()
+        return words_result(" ".join(w for w in out.split() if w[0] not in "[("))
+
+
+class Fake:
+    """For tests: hears one word of a fixed sentence for every half second."""
+    SAY = "this is a dictation test".split()
+
+    def __init__(self, rate):
+        self.step, self.n = int(rate), 0
+
+    def audio(self, data):
+        self.n += len(data)
+        return {"partial": " ".join(self.SAY[:self.n // self.step])}
+
+    def finish(self):
+        n, self.n = self.n, 0
+        return words_result(" ".join(self.SAY[:n // self.step]))
+
+
+def recogniser(engine, rate):
+    """Child: frames of a type byte, a length and data on stdin; JSON lines on stdout."""
+    r = {"vosk": Vosk, "whisper": Whisper, "fake": Fake}[engine](float(rate))
+    stdin, out = sys.stdin.buffer, sys.stdout.buffer
+    while True:
+        head = stdin.read(5)
+        if len(head) < 5:
+            return
+        kind, size = struct.unpack("<cI", head)
+        data = stdin.read(size)
+        answer = r.audio(data) if kind == b"a" else r.finish()
+        out.write(json.dumps(answer).encode() + b"\n")
+        out.flush()
+
+
+# ---- the server ----
+
+class Client:
+    all = set()
+
+    def __init__(self, reader, writer):
+        self.r, self.w, self.rate, self.child, self.pump, self.quiet = reader, writer, 16000.0, None, None, None
+
+    async def handshake(self):
+        head = (await asyncio.wait_for(self.r.readuntil(b"\r\n\r\n"), 5)).decode("latin-1").split("\r\n")
+        h = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:]) if k}
+        # a web page always names its origin: no page may talk to this
+        if "origin" in h or "websocket" not in h.get("upgrade", "").lower() or "sec-websocket-key" not in h:
+            self.w.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return False
+        key = base64.b64encode(hashlib.sha1((h["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        self.w.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + key + b"\r\n\r\n")
+        return True
+
+    def send(self, op, data=b""):
+        n = len(data)
+        size = bytes([n]) if n < 126 else b"\x7e" + struct.pack(">H", n) if n < 65536 else b"\x7f" + struct.pack(">Q", n)
+        self.w.write(bytes([0x80 | op]) + size + data)
+
+    async def message(self):
+        kind, whole = None, b""
+        while True:
+            a, b = await self.r.readexactly(2)
+            op, n = a & 15, b & 127
+            if n == 126:
+                n, = struct.unpack(">H", await self.r.readexactly(2))
+            elif n == 127:
+                n, = struct.unpack(">Q", await self.r.readexactly(8))
+            if not b & 128 or n + len(whole) > MAX_FRAME:
+                raise ValueError("bad frame")
+            mask = await self.r.readexactly(4)
+            data = await self.r.readexactly(n)
+            if n:
+                key = (mask * (n // 4 + 1))[:n]
+                data = (int.from_bytes(data, "big") ^ int.from_bytes(key, "big")).to_bytes(n, "big")
+            if op == 8:
+                self.send(8, data[:2])
+                return None, b""
+            if op == 9:
+                self.send(10, data)
+            elif op in (0, 1, 2):
+                kind, whole = op or kind, whole + data
+                if a & 128:
+                    return kind, whole
+
+    async def answers(self, child):
+        while line := await child.stdout.readline():
+            self.send(1, line.strip())
+            await self.w.drain()
+        if self.child is child:  # it died: the next audio starts another
+            print("recogniser ended", file=sys.stderr)
+            self.child = None
+            self.send(1, b'{"partial": ""}')
+
+    async def tell(self, kind, data=b""):
+        if self.quiet:
+            self.quiet.cancel()
+        if not self.child:
+            if kind == b"f":
+                return
+            self.child = await asyncio.create_subprocess_exec(sys.executable, os.path.abspath(__file__), "--recogniser", ENGINE,
+                                                              str(self.rate), stdin=subprocess.PIPE, stdout=subprocess.PIPE, limit=MAX_FRAME)
+            self.pump = asyncio.create_task(self.answers(self.child))
+        try:
+            self.child.stdin.write(struct.pack("<cI", kind, len(data)) + data)
+            await self.child.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        self.quiet = asyncio.get_running_loop().call_later(IDLE, self.unload)
+
+    def unload(self):
+        child, self.child = self.child, None
+        if child and child.returncode is None:
+            child.kill()
+
+    async def run(self):
+        if not await self.handshake():
+            return
+        while True:
+            kind, data = await self.message()
+            if kind is None:
+                return
+            if kind == 2:
+                await self.tell(b"a", data)
+                continue
+            m = json.loads(data)
+            if "config" in m:
+                rate = float(m["config"].get("sample_rate", self.rate))
+                if not 8000 <= rate <= 48000:
+                    raise ValueError("bad sample rate")
+                self.rate = rate
+            elif "reset" in m or "eof" in m:
+                await self.tell(b"f")
+
+
+async def client(reader, writer):
+    if len(Client.all) >= MAX_CLIENTS:
+        writer.close()
+        return
+    c = Client(reader, writer)
+    Client.all.add(c)
+    try:
+        await c.run()
+    except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, ConnectionError, ValueError, AttributeError, TypeError) as e:
+        if not isinstance(e, (asyncio.IncompleteReadError, ConnectionError)):
+            print("client dropped:", type(e).__name__, file=sys.stderr)
+    finally:
+        Client.all.discard(c)
+        if c.quiet:
+            c.quiet.cancel()
+        c.unload()
+        writer.close()
+
+
+def stop():
+    """The keyboard keeps its connection open for good: do not wait for it"""
+    for c in Client.all:
+        c.unload()
+    os._exit(0)
+
+
+async def main():
+    if os.environ.get("LISTEN_PID") == str(os.getpid()) and os.environ.get("LISTEN_FDS") == "1":
+        s = socket.socket(fileno=3)
+    else:
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", PORT))
+    server = await asyncio.start_server(client, sock=s)
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop)
+    await server.serve_forever()
+
+
+if len(sys.argv) == 4 and sys.argv[1] == "--recogniser":
+    recogniser(sys.argv[2], sys.argv[3])
+else:
+    asyncio.run(main())
