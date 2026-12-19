@@ -20,6 +20,10 @@
 #
 # The daemon serves one client at a time, so this replaces fpd-unlockd
 # rather than running beside it: the package masks that user unit.
+#
+# While the phone is unlocked others use the reader: a password prompt or
+# sudo (pam_sfduo_finger) and the Fingers app. A buzz says it is listening,
+# so a request nobody expected does not go unnoticed.
 
 import sys
 
@@ -39,6 +43,7 @@ FEEDBACK_PATH = "/org/sigxcpu/Feedback"
 APP_ID = "sfduo-fingerprint"
 UNLOCKED_EVENT = "message-sent-instant"     # 150 ms in the default theme
 UNKNOWN_EVENT = "bell-terminal"             # 100 ms
+LISTENING_EVENT = "bell-terminal"
 
 REPLY_STARTED = 0
 REARM_MS = 400          # after the daemon goes idle, before asking again
@@ -183,10 +188,18 @@ class Unlocker:
                 self._feedback(UNKNOWN_EVENT)
         elif signal == "StateChanged" and params[0] == "FPSTATE_IDLE":
             # the attempt is over - timed out, failed or done; while the
-            # phone is still locked and lit, listen again
-            if self.armed:
+            # phone is still locked and lit, listen again. Somebody else's
+            # counts too: we were refused while theirs was running
+            if self.armed or self._wanted():
                 self.armed = False
                 self._schedule(REARM_MS)
+        elif not self.armed and not self.locked:
+            if signal == "Identified":
+                self._feedback(UNLOCKED_EVENT)
+            elif (signal == "StateChanged" and params[0] == "FPSTATE_IDENTIFYING"
+                  or signal == "ErrorInfo" and params[0] == "FINGER_NOT_RECOGNIZED"
+                  or signal == "EnrollProgressChanged"):
+                self._feedback(LISTENING_EVENT)
 
     def _unlock(self):
         try:

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Fingers
+Comment=Add and remove the fingers that open this phone
+Exec=/usr/local/bin/sfduo-fingers
+Icon=auth-fingerprint-symbolic
+Terminal=false
+Categories=GTK;Settings;
+Keywords=fingerprint;finger;unlock;password;
+X-Purism-FormFactor=Workstation;Mobile;

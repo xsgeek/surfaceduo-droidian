@@ -199,6 +199,8 @@ bee1861):
 - 0018 with the panels stacked the lock screen's clock is on the lower one
 - 0019 the sound settings stop listening for phone streams when destroyed (the
   shell crashed on a call after the display had been turned)
+- 0020 a password prompt keeps what was typed while a finger was asked for
+  (`../fingerprint`), and says that the last attempt failed when it asks again
 
 **The keyboard** (`osk-patches-stevia/`, on droidian's phosh-osk-stevia
 `group/next/phosh-0.55`, cfcbe7a): see below. 0004 follows the display when it

@@ -1,0 +1,229 @@
+#!/usr/bin/python3
+# Fingers: see, add and remove the fingers that open this phone. The work is done by sfduo-finger-admin, which asks
+# for the phone's password; this is only its face.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import json
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "com.xsgeek.sfduo.Fingers"
+SOCKET = "/run/sfduo-finger-admin.sock"
+FP = ("org.droidian.fingerprint", "/org/droidian/fingerprint", "org.droidian.fingerprint")
+FINGERS = [f"{side}-{name}-finger" for side in ("right", "left") for name in ("index", "middle", "ring", "little")] \
+    + ["right-thumb", "left-thumb"]
+ERRORS = {
+    "password": "That is not the phone’s password. The short PIN does not work here.",
+    "busy": "The fingerprint reader is in use. Try again in a moment.",
+    "exists": "That finger is stored already.",
+    "missing": "That finger is not stored any more.",
+    "locked": "The phone was locked, so nothing was changed.",
+    "timeout": "The reader felt no finger for a while, so nothing was stored.",
+    "failed": "The fingerprint reader reported a fault. Nothing was changed.",
+}
+HINTS = {
+    "partial": "Cover more of the reader.",
+    "dirty": "The reader or your finger may need a wipe.",
+    "slow": "Lift your finger a little sooner.",
+    "fast": "Hold your finger a little longer.",
+}
+
+
+def label(finger):
+    return finger.replace("-", " ").capitalize()
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Fingers", default_width=420, default_height=640)
+        self.set_size_request(320, 240)
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.stored = []
+        self.group = None
+        self.page = Adw.PreferencesPage()
+        self.toasts = Adw.ToastOverlay(child=self.page)
+        view = Adw.ToolbarView(content=self.toasts)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_content(view)
+        self.bus.signal_subscribe(FP[0], FP[2], "ListChanged", FP[1], None, Gio.DBusSignalFlags.NONE,
+                                  lambda *_: self.refresh())
+        self.refresh()
+
+    # ---- the list ----
+
+    def refresh(self):
+        self.bus.call(*FP, "GetAll", None, GLib.VariantType("(as)"), Gio.DBusCallFlags.NONE, 5000, None, self.on_list)
+
+    def on_list(self, bus, result):
+        try:
+            self.stored, fault = sorted(bus.call_finish(result).unpack()[0]), None
+        except GLib.Error as err:
+            self.stored, fault = [], err.message
+            print(err.message, file=sys.stderr)
+        if self.group:
+            self.page.remove(self.group)
+        self.group = Adw.PreferencesGroup(
+            title="Stored fingers",
+            description="The fingerprint reader does not answer." if fault else
+            "Each of these unlocks the phone, answers password prompts and allows sudo." if self.stored else
+            "No finger is stored yet.")
+        for finger in self.stored:
+            row = Adw.ActionRow(title=label(finger))
+            row.add_prefix(Gtk.Image(icon_name="auth-fingerprint-symbolic"))
+            button = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
+                                tooltip_text=f"Remove {label(finger).lower()}")
+            button.add_css_class("flat")
+            button.connect("clicked", lambda _b, f=finger: self.ask("remove", f))
+            row.add_suffix(button)
+            self.group.add(row)
+        if not fault and any(f not in self.stored for f in FINGERS):
+            add = Adw.ButtonRow(title="Add a finger", start_icon_name="list-add-symbolic")
+            add.connect("activated", lambda _r: self.ask("add"))
+            self.group.add(add)
+        self.page.add(self.group)
+
+    # ---- the password ----
+
+    def ask(self, op, finger=None):
+        dialog = Adw.AlertDialog(
+            heading="Add a finger" if op == "add" else f"Remove {label(finger).lower()}?",
+            body="Enter the phone’s password, not the short PIN.")
+        box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        box.add_css_class("boxed-list")
+        free = [f for f in FINGERS if f not in self.stored]
+        combo = None
+        if op == "add":
+            combo = Adw.ComboRow(title="Finger", model=Gtk.StringList.new([label(f) for f in free]))
+            box.append(combo)
+        entry = Adw.PasswordEntryRow(title="Password")
+        box.append(entry)
+        dialog.set_extra_child(box)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("go", "Continue" if op == "add" else "Remove")
+        dialog.set_close_response("cancel")
+        dialog.set_default_response("go")
+        dialog.set_response_appearance("go", Adw.ResponseAppearance.SUGGESTED if op == "add"
+                                       else Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_response_enabled("go", False)
+        entry.connect("changed", lambda e: dialog.set_response_enabled("go", bool(e.get_text())))
+
+        def go():
+            password = entry.get_text()
+            entry.set_text("")
+            if password:
+                Request(self, op, free[combo.get_selected()] if combo else finger, password)
+
+        def activated(_entry):
+            go()
+            dialog.force_close()
+        entry.connect("entry-activated", activated)
+        dialog.connect("response", lambda _d, response: go() if response == "go" else None)
+        dialog.present(self)
+        entry.grab_focus()
+
+    def tell(self, heading, body):
+        dialog = Adw.AlertDialog(heading=heading, body=body)
+        dialog.add_response("ok", "OK")
+        dialog.present(self)
+
+
+class Request:
+    """One request to sfduo-finger-admin, with a dialog while a finger is being learned."""
+
+    def __init__(self, window, op, finger, password):
+        self.window, self.op, self.finger = window, op, finger
+        self.over = False
+        self.cancel = Gio.Cancellable()
+        self.dialog = self.bar = None
+        self.connection = self.lines = None
+        self.message = json.dumps({"op": op, "finger": finger, "password": password}).encode() + b"\n"
+        Gio.SocketClient().connect_async(Gio.UnixSocketAddress.new(SOCKET), self.cancel, self.on_connected)
+
+    def on_connected(self, client, result):
+        try:
+            self.connection = client.connect_finish(result)
+            self.connection.get_output_stream().write_all(self.message, self.cancel)
+        except GLib.Error as err:
+            print(err.message, file=sys.stderr)
+            self.end("failed")
+            return
+        finally:
+            self.message = None
+        self.lines = Gio.DataInputStream.new(self.connection.get_input_stream())
+        self.next()
+
+    def next(self):
+        self.lines.read_line_async(GLib.PRIORITY_DEFAULT, self.cancel, self.on_line)
+
+    def on_line(self, stream, result):
+        try:
+            line, _length = stream.read_line_finish_utf8(result)
+            answer = json.loads(line) if line else {"error": "failed"}
+        except (GLib.Error, ValueError):
+            answer = {"error": "failed"}
+        if self.over:
+            return
+        if "done" in answer or "error" in answer:
+            self.end(answer.get("error"))
+            return
+        if "started" in answer and self.op == "add":
+            self.show()
+        elif "progress" in answer and self.dialog:
+            self.bar.set_fraction(min(max(answer["progress"], 0), 100) / 100)
+            if answer["progress"]:
+                self.dialog.set_body("Good. Lift your finger, then touch the reader again.")
+        elif "hint" in answer and self.dialog:
+            self.dialog.set_body(HINTS.get(answer["hint"], ""))
+        self.next()
+
+    def show(self):
+        self.bar = Gtk.ProgressBar()
+        self.dialog = Adw.AlertDialog(heading=label(self.finger), extra_child=self.bar,
+                                      body="Touch the fingerprint reader on the side of the phone, then lift your finger. "
+                                           "Repeat until the bar is full.")
+        self.dialog.add_response("cancel", "Cancel")
+        self.dialog.set_close_response("cancel")
+        self.dialog.connect("response", lambda *_: self.stop())
+        self.dialog.present(self.window)
+
+    def stop(self):
+        """Cancelled: closing the line makes the service let the reader go."""
+        if not self.over:
+            self.over = True
+            self.cancel.cancel()
+            self.close()
+
+    def close(self):
+        if self.connection:
+            self.connection.close_async(GLib.PRIORITY_DEFAULT, None, None)
+
+    def end(self, error):
+        self.over = True
+        self.close()
+        if self.dialog:
+            self.dialog.force_close()
+        if error:
+            self.window.tell("Finger not added" if self.op == "add" else "Finger not removed",
+                             ERRORS.get(error, ERRORS["failed"]))
+        else:
+            self.window.toasts.add_toast(Adw.Toast(
+                title=f"{label(self.finger)} {'added' if self.op == 'add' else 'removed'}"))
+        self.window.refresh()
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+
+    def do_activate(self):
+        (self.get_active_window() or Window(self)).present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

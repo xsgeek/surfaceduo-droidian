@@ -1,0 +1,19 @@
+[Unit]
+Description=Add or remove a finger
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/local/libexec/sfduo-finger-admin
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sfduo-finger-admin
+RuntimeMaxSec=600
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+# Nothing that needs a mount or network namespace (ProtectSystem, PrivateTmp, PrivateNetwork ...): on this kernel
+# making one takes tens of seconds, each step waiting in synchronize_rcu, and the app would wait with it.
+LimitCORE=0

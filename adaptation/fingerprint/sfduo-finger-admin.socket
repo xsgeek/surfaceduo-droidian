@@ -1,0 +1,12 @@
+[Unit]
+Description=Add and remove fingers with the phone's password
+
+[Socket]
+ListenStream=/run/sfduo-finger-admin.sock
+SocketMode=0660
+SocketGroup=droidian
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

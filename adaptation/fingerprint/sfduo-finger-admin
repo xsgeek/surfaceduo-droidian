@@ -1,0 +1,274 @@
+#!/usr/bin/python3 -I
+# sfduo-finger-admin: adds and removes fingers, for somebody who gives the phone's password.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# A finger opens the lock screen, on-screen prompts and sudo, so a program must not be able to store one by itself.
+# The bus rule beside this file keeps the phone's user from asking droidian-fpd for it; this is the way that is left.
+# systemd starts one of these, as root, for each connection to /run/sfduo-finger-admin.sock (standard input).
+#
+# One request, one line of JSON: {"op": "add" | "remove", "finger": "right-index-finger", "password": "..."}
+# Answers, a line each: {"started": true}, {"progress": 0-100}, {"hint": "partial"}; then {"done": true} or
+# {"error": "password" | "busy" | "exists" | "missing" | "refused" | "request" | "locked" | "failed" | "timeout"}
+# The service does the work itself: there is never a moment in which other programs may do it too.
+
+import ctypes as C
+import fcntl
+import json
+import os
+import pwd
+import signal
+import socket
+import struct
+import sys
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+FP_NAME = "org.droidian.fingerprint"
+FP_PATH = "/org/droidian/fingerprint"
+LOGIN_NAME = "org.freedesktop.login1"
+SESSION_IF = "org.freedesktop.login1.Session"
+PROPS_IF = "org.freedesktop.DBus.Properties"
+PAM_SERVICE = b"sfduo-password"
+LOCK = "/run/sfduo-finger-admin.lock"
+BUS_ADDRESS = "unix:path=/run/dbus/system_bus_socket"
+FINGERS = [f"{side}-{name}-finger" for side in ("right", "left") for name in ("index", "middle", "ring", "little")] \
+    + ["right-thumb", "left-thumb"]
+QUIET_S = 40            # without any progress
+REPLIES = {3: "busy", 5: "exists", 6: "missing"}
+HINTS = {"FPACQUIRED_PARTIAL": "partial", "FPACQUIRED_INSUFFICIENT": "partial", "FPACQUIRED_IMAGER_DIRTY": "dirty",
+         "FPACQUIRED_TOO_SLOW": "slow", "FPACQUIRED_TOO_FAST": "fast"}
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+class Refused(Exception):
+    pass
+
+
+# ---- the password ---------------------------------------------------------
+
+class Message(C.Structure):
+    _fields_ = [("style", C.c_int), ("text", C.c_char_p)]
+
+
+class Response(C.Structure):
+    _fields_ = [("text", C.c_void_p), ("code", C.c_int)]
+
+
+CONV = C.CFUNCTYPE(C.c_int, C.c_int, C.POINTER(C.POINTER(Message)), C.POINTER(C.POINTER(Response)), C.c_void_p)
+
+
+class Conversation(C.Structure):
+    _fields_ = [("function", CONV), ("data", C.c_void_p)]
+
+
+def password_is_right(user, password):
+    pam, libc = C.CDLL("libpam.so.0"), C.CDLL(None)
+    libc.calloc.restype = libc.strdup.restype = C.c_void_p
+    libc.calloc.argtypes = [C.c_size_t, C.c_size_t]
+    libc.strdup.argtypes = [C.c_char_p]
+    pam.pam_start.argtypes = [C.c_char_p, C.c_char_p, C.POINTER(Conversation), C.POINTER(C.c_void_p)]
+    for f in (pam.pam_authenticate, pam.pam_acct_mgmt, pam.pam_end):
+        f.argtypes = [C.c_void_p, C.c_int]
+
+    def converse(n, messages, responses, _data):
+        answers = C.cast(libc.calloc(n, C.sizeof(Response)), C.POINTER(Response))
+        for i in range(n):
+            if messages[i].contents.style in (1, 2):
+                answers[i].text = libc.strdup(password)
+        responses[0] = answers
+        return 0
+
+    conversation, handle = Conversation(CONV(converse), None), C.c_void_p()
+    if pam.pam_start(PAM_SERVICE, user.encode(), C.byref(conversation), C.byref(handle)) != 0:
+        return False
+    code = pam.pam_authenticate(handle, 0x8001)         # PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK
+    if code == 0:
+        code = pam.pam_acct_mgmt(handle, 0x8001)
+    pam.pam_end(handle, code)
+    return code == 0
+
+
+# ---- who is asking, and for what ------------------------------------------
+
+def read_request(conn):
+    conn.settimeout(10)
+    data = b""
+    while not data.endswith(b"\n"):
+        part = conn.recv(4096)
+        data += part
+        if not part or len(data) > 4096:
+            raise Refused("request")
+    try:
+        request = json.loads(data)
+        op, finger, password = request["op"], request["finger"], request["password"].encode()
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Refused("request") from None
+    if op not in ("add", "remove") or not isinstance(finger, str) or (op == "add" and finger not in FINGERS):
+        raise Refused("request")
+    if not password or len(password) > 512 or b"\0" in password:
+        raise Refused("password")
+    return op, finger, password
+
+
+class Admin:
+    def __init__(self, conn):
+        self.conn = conn
+        self.loop = GLib.MainLoop()
+        self.bus = Gio.DBusConnection.new_for_address_sync(
+            BUS_ADDRESS, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            None, None)
+        self.session = None
+        self.reader = None
+        self.accepted = self.finished = self.mine = False
+        self.error = "failed"
+        self.quiet = None
+
+    def say(self, **answer):
+        try:
+            self.conn.sendall(json.dumps(answer).encode() + b"\n")
+        except OSError:
+            self.stop("gone")
+
+    def call(self, name, path, interface, method, args=None, kind=None):
+        return self.bus.call_sync(name, path, interface, method, args, GLib.VariantType(kind) if kind else None,
+                                  Gio.DBusCallFlags.NONE, 5000, None).unpack()
+
+    def prop(self, path, interface, name):
+        return self.call(LOGIN_NAME, path, PROPS_IF, "Get", GLib.Variant("(ss)", (interface, name)), "(v)")[0]
+
+    def check_caller(self, uid):
+        """The caller has to be the one signed in on the screen, with the phone unlocked."""
+        _sid, path = self.prop("/org/freedesktop/login1/seat/seat0", "org.freedesktop.login1.Seat", "ActiveSession")
+        if uid == 0 or path == "/" or self.prop(path, SESSION_IF, "User")[0] != uid:
+            raise Refused("refused")
+        self.session = path
+        self.check_lock()
+
+    def check_lock(self):
+        if self.prop(self.session, SESSION_IF, "LockedHint"):
+            raise Refused("locked")
+
+    def run(self, op, finger):
+        dbus = ("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
+        self.reader = self.call(*dbus, "GetNameOwner", GLib.Variant("(s)", (FP_NAME,)), "(s)")[0]
+        if self.call(*dbus, "GetConnectionUnixUser", GLib.Variant("(s)", (self.reader,)), "(u)")[0] != 0:
+            raise Refused("refused")
+        none = Gio.DBusSignalFlags.NONE
+        self.bus.signal_subscribe(self.reader, FP_NAME, None, FP_PATH, None, none, self.on_reader, (op, finger))
+        self.bus.signal_subscribe(LOGIN_NAME, PROPS_IF, "PropertiesChanged", self.session, None, none, self.on_session)
+        self.bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", None, FP_NAME,
+                                  none, lambda *_: self.stop("failed"))
+        self.check_lock()           # from here on a lock is heard
+        GLib.io_add_watch(self.conn.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR, self.on_client)
+        for s in (signal.SIGTERM, signal.SIGINT):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, s, self.stop, "failed")
+        self.heard()
+        self.mine = True
+        self.bus.call(self.reader, FP_PATH, FP_NAME, "Enroll" if op == "add" else "Remove", GLib.Variant("(s)", (finger,)),
+                      GLib.VariantType("(i)"), Gio.DBusCallFlags.NONE, 5000, None, self.on_reply)
+        self.loop.run()
+        if self.mine:               # ours and not over: let the reader go; it refuses this from anyone else
+            try:
+                self.call(self.reader, FP_PATH, FP_NAME, "Abort")
+            except GLib.Error as err:
+                log(f"Abort: {err.message}")
+        if not self.finished:
+            raise Refused(self.error)
+
+    def stop(self, error):
+        self.error = error
+        self.loop.quit()
+        return False
+
+    def heard(self):
+        if self.quiet is not None:
+            GLib.source_remove(self.quiet)
+        self.quiet = GLib.timeout_add_seconds(QUIET_S, self.on_quiet)
+
+    def on_quiet(self):
+        self.quiet = None
+        return self.stop("timeout")
+
+    def on_client(self, _fd, _condition):
+        return self.stop("gone")    # it has nothing more to say: closed, or not our app
+
+    def on_session(self, *_):
+        try:
+            self.check_lock()
+        except (Refused, GLib.Error):
+            self.stop("locked")
+
+    def on_reply(self, bus, result):
+        try:
+            code = bus.call_finish(result).unpack()[0]
+        except GLib.Error as err:
+            log(err.message)
+            self.stop("failed")
+            return
+        if code != 0:
+            self.mine = False
+            self.stop(REPLIES.get(code, "failed"))
+            return
+        self.accepted = True
+        self.say(started=True)
+
+    def on_reader(self, _bus, _sender, _path, _interface, name, args, what):
+        value = args.unpack()[0] if args.n_children() else None
+        if name == ("Added" if what[0] == "add" else "Removed"):
+            self.finished = self.finished or value == what[1]
+        elif not self.accepted:
+            return
+        elif name == "EnrollProgressChanged":
+            self.heard()
+            self.say(progress=value)
+        elif name == "AcquisitionInfo" and value in HINTS:
+            self.say(hint=HINTS[value])
+        elif name == "ErrorInfo":
+            log(f"reader: {value}")
+        elif name == "StateChanged" and value == "FPSTATE_IDLE":
+            self.mine = False
+            self.stop("failed")
+
+
+def main():
+    conn = socket.socket(fileno=os.dup(0))
+    uid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+    admin, op = None, "request"
+    try:
+        op, finger, password = read_request(conn)
+        conn.settimeout(5)
+        admin = Admin(conn)
+        admin.check_caller(uid)
+        lock = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        try:                        # one at a time, so guessing a password is no faster here than elsewhere
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused("busy") from None
+        if not password_is_right(pwd.getpwuid(uid).pw_name, password):
+            raise Refused("password")
+        del password
+        admin.run(op, finger)
+        log(f"{op}: done")
+        answer = {"done": True}
+    except Refused as err:
+        log(f"{op}: {err}")
+        answer = {"error": str(err)}
+    except (GLib.Error, OSError, KeyError) as err:
+        log(f"{op}: {err}")
+        answer = {"error": "failed"}
+    try:
+        conn.sendall(json.dumps(answer).encode() + b"\n")
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    main()
