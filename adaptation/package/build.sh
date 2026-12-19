@@ -1099,7 +1099,8 @@ Architecture: arm64
 Maintainer: Ivan Verbovoy <145046797+iverbovoy@users.noreply.github.com>
 Section: misc
 Priority: optional
-Recommends: python3-gi, gir1.2-gtk-3.0, dconf-cli, python3-evdev, e2fsprogs
+Depends: python3-evdev
+Recommends: python3-gi, gir1.2-gtk-3.0, dconf-cli, e2fsprogs
 Description: Surface Duo 1 adaptation for Droidian (sfduo)
  USB RNDIS gadget access (172.16.42.1, telnet fallback) and, as bring-up
  progresses, touch / wifi / sensor plumbing for the Microsoft Surface Duo 1.
