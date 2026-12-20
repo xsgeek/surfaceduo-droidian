@@ -1,0 +1,243 @@
+From 257ae2d7d7e2cd78d1123ec53b16f5427a143eac Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:41:21 -0500
+Subject: [PATCH] shell: a display can shrink to one panel and grow back
+
+The monitor takes the current mode as it is, not the largest seen; on one
+panel there is no seam and nothing is moved aside for it. Bars are not made
+again while they are being made: mapping one handles other events, and a
+second turn or fold taking them away then ended the shell.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/layout-manager.c  | 39 +++++++++++++++++++++++++++++++++++++++
+ src/layout-manager.h  |  1 +
+ src/monitor/monitor.c | 18 ++++++++++++++++--
+ src/shell.c           | 42 +++++++++++++++++++++++++++++++++++++++---
+ 4 files changed, 95 insertions(+), 5 deletions(-)
+
+diff --git a/src/layout-manager.c b/src/layout-manager.c
+index bd4e8e4..c79d8c3 100644
+--- a/src/layout-manager.c
++++ b/src/layout-manager.c
+@@ -502,6 +502,41 @@ phosh_layout_manager_get_box_shifts (PhoshLayoutManager *self,
+ }
+ 
+ 
++/**
++ * phosh_layout_manager_is_one_panel:
++ * @self: The layout manager
++ *
++ * A display made of two panels with a seam between them can be folded back on
++ * itself. The compositor then gives it a mode as wide as one of them, and it
++ * is an ordinary display without a seam.
++ *
++ * Returns: %TRUE if only one of the display's panels is used
++ */
++gboolean
++phosh_layout_manager_is_one_panel (PhoshLayoutManager *self)
++{
++  GListModel *cutouts;
++
++  g_return_val_if_fail (PHOSH_IS_LAYOUT_MANAGER (self), FALSE);
++
++  if (self->panel == NULL || self->builtin == NULL)
++    return FALSE;
++
++  cutouts = gm_display_panel_get_cutouts (self->panel);
++  for (int i = 0; i < g_list_model_get_n_items (cutouts); i++) {
++    g_autoptr (GmCutout) cutout = g_list_model_get_item (cutouts, i);
++    const GmRect *bounds = gm_cutout_get_bounds (cutout);
++
++    /* the hinge is past the display's edge */
++    if (bounds->y == 0 && bounds->height >= self->builtin->height &&
++        bounds->x >= self->builtin->width)
++      return TRUE;
++  }
++
++  return FALSE;
++}
++
++
+ /* The seam as the panel describes it, however the display is turned */
+ static gboolean
+ find_seam (PhoshLayoutManager *self, GdkRectangle *seam)
+@@ -533,6 +568,10 @@ find_seam (PhoshLayoutManager *self, GdkRectangle *seam)
+     if (rect.height < height || rect.width >= self->builtin->width / scale)
+       continue;
+ 
++    /* only one of the panels is used: no seam */
++    if (rect.x >= self->builtin->width / scale)
++      continue;
++
+     *seam = rect;
+     g_debug ("Display has a seam at %d, %d wide", rect.x, rect.width);
+     return TRUE;
+diff --git a/src/layout-manager.h b/src/layout-manager.h
+index 9e2e93e..31db800 100644
+--- a/src/layout-manager.h
++++ b/src/layout-manager.h
+@@ -25,6 +25,7 @@ void                         phosh_layout_manager_get_box_shifts       (PhoshLay
+                                                                         guint *network_shift,
+                                                                         guint *indicators_shift,
+                                                                         guint *settings_shift);
++gboolean                     phosh_layout_manager_is_one_panel         (PhoshLayoutManager *self);
+ gboolean                     phosh_layout_manager_get_seam             (PhoshLayoutManager *self,
+                                                                         GdkRectangle *seam);
+ gboolean                     phosh_layout_manager_get_stacked_seam     (PhoshLayoutManager *self,
+diff --git a/src/monitor/monitor.c b/src/monitor/monitor.c
+index 45d61d0..d71d7e5 100644
+--- a/src/monitor/monitor.c
++++ b/src/monitor/monitor.c
+@@ -138,12 +138,26 @@ output_handle_mode (void             *data,
+   mode.flags = flags;
+   mode.refresh = refresh;
+ 
++  /* An output that changes its mode says the new one again and again */
++  if (flags & WL_OUTPUT_MODE_CURRENT) {
++    for (guint i = 0; i < self->modes->len; i++) {
++      PhoshMonitorMode *known = &g_array_index (self->modes, PhoshMonitorMode, i);
++
++      if (known->width == width && known->height == height && known->refresh == refresh) {
++        self->current_mode = i;
++        self->width = width;
++        self->height = height;
++        return;
++      }
++    }
++  }
++
+   g_array_append_val (self->modes, mode);
+ 
+-  if (width > self->width)
++  if (width > self->width || flags & WL_OUTPUT_MODE_CURRENT)
+     self->width = width;
+ 
+-  if (height > self->height)
++  if (height > self->height || flags & WL_OUTPUT_MODE_CURRENT)
+     self->height = height;
+ 
+   if (flags & WL_OUTPUT_MODE_CURRENT)
+diff --git a/src/shell.c b/src/shell.c
+index b5a0560..8c19c22 100644
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -149,6 +149,8 @@ typedef struct {
+    * each half of the device has its own shade. NULL otherwise. */
+   PhoshDragSurface           *top_panel_right;
+   GtkCssProvider             *stacked_css;
++  gboolean              panels_busy;         /* being made */
++  guint                 panels_outdated_id;  /* to look again once they are */
+   /* where on the output an app was last launched from, or -1 (splash.c) */
+   int                         launch_x;
+   int                         last_launch_x;
+@@ -533,6 +535,7 @@ static void panels_dispose (PhoshShell *self);
+  * margins of a display with its panels side by side. With them stacked those
+  * push everything past the display's edge: undo them, and keep what stands in
+  * the middle - the lock screen, the system dialogs - on one panel instead.
++ * With only one panel used there are no margins to keep at all.
+  */
+ static void
+ phosh_shell_sync_stacked_css (PhoshShell *self)
+@@ -540,9 +543,12 @@ phosh_shell_sync_stacked_css (PhoshShell *self)
+   PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
+   g_autofree char *css = NULL;
+   GdkRectangle seam;
++  gboolean stacked, one_panel;
+   int lower;
+ 
+-  if (!priv->stacked_css && !phosh_layout_manager_get_stacked_seam (priv->layout_manager, &seam))
++  stacked = phosh_layout_manager_get_stacked_seam (priv->layout_manager, &seam);
++  one_panel = phosh_layout_manager_is_one_panel (priv->layout_manager);
++  if (!priv->stacked_css && !stacked && !one_panel)
+     return;
+ 
+   g_idle_add_once (resize_layer_surfaces, NULL);
+@@ -553,10 +559,10 @@ phosh_shell_sync_stacked_css (PhoshShell *self)
+     g_clear_object (&priv->stacked_css);
+   }
+ 
+-  if (!phosh_layout_manager_get_stacked_seam (priv->layout_manager, &seam))
++  if (!stacked && !one_panel)
+     return;
+ 
+-  lower = seam.y + seam.height;
++  lower = stacked ? seam.y + seam.height : 0;
+   css = g_strdup_printf (
+     "#top-bar > :last-child { opacity: 1; }\n"
+     "phosh-lockscreen .p-large { min-width: 0; margin-top: %dpx; }\n"
+@@ -622,6 +628,23 @@ phosh_shell_sync_top_panels (PhoshShell *self, PhoshMonitor *monitor)
+ }
+ 
+ 
++static void on_primary_monitor_configured (PhoshShell *self, PhoshMonitor *monitor);
++
++
++static gboolean
++on_panels_outdated (gpointer data)
++{
++  PhoshShell *self = PHOSH_SHELL (data);
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++
++  priv->panels_outdated_id = 0;
++  if (priv->primary_monitor)
++    on_primary_monitor_configured (self, priv->primary_monitor);
++
++  return G_SOURCE_REMOVE;
++}
++
++
+ static void
+ on_primary_monitor_configured (PhoshShell *self, PhoshMonitor *monitor)
+ {
+@@ -632,6 +655,15 @@ on_primary_monitor_configured (PhoshShell *self, PhoshMonitor *monitor)
+   g_return_if_fail (PHOSH_IS_MONITOR (monitor));
+   priv = phosh_shell_get_instance_private (self);
+ 
++  /* Mapping a panel waits for the compositor and handles whatever else it had
++   * to say. Turned or folded again just then, the panels being made must not be
++   * taken away from under their own feet: look again when they are done. */
++  if (priv->panels_busy) {
++    if (!priv->panels_outdated_id)
++      priv->panels_outdated_id = g_idle_add (on_panels_outdated, self);
++    return;
++  }
++
+   phosh_shell_sync_top_panels (self, monitor);
+ 
+   phosh_shell_get_area (self, NULL, &height);
+@@ -671,6 +703,7 @@ static void
+ panels_create (PhoshShell *self)
+ {
+   PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++  gboolean busy = priv->panels_busy;
+   PhoshWayland *wl = phosh_wayland_get_default ();
+   PhoshMonitor *monitor;
+   PhoshAppGrid *app_grid;
+@@ -678,6 +711,7 @@ panels_create (PhoshShell *self)
+   monitor = phosh_shell_get_primary_monitor (self);
+   g_return_if_fail (monitor);
+ 
++  priv->panels_busy = TRUE;
+   top_panels_create (self, monitor);
+ 
+   /* Home is created after the top-panel so it honors its exclusive zone */
+@@ -697,6 +731,7 @@ panels_create (PhoshShell *self)
+                           app_grid,
+                           "filter-adaptive",
+                           G_BINDING_SYNC_CREATE | G_BINDING_INVERT_BOOLEAN);
++  priv->panels_busy = busy;
+ }
+ 
+ 
+@@ -838,6 +873,7 @@ phosh_shell_dispose (GObject *object)
+ 
+   g_clear_handle_id (&priv->startup_finished_id, g_source_remove);
+ 
++  g_clear_handle_id (&priv->panels_outdated_id, g_source_remove);
+   panels_dispose (self);
+   g_clear_pointer (&priv->faders, g_ptr_array_unref);
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,808 @@
+From 836b4b1deac5fc4f1c88363c97197f805d6330d7 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:41:21 -0500
+Subject: [PATCH 22/23] output: the mode of one panel shows the right one only
+
+Folded back on itself the Duo has one screen in front of the user. Given a
+custom mode the size of one panel, the output keeps its whole swapchain - the
+hwcomposer window cannot change size - and draws into the right panel of it,
+the left one black. Touch and pen are mapped from the whole digitizer, and a
+touch on the dark panel is ignored. Windows remember the panel they had and
+return to it with the whole display.
+
+A layer surface whose margins leave it no size, made just as the display
+shrinks, is configured small instead of never: its client was disconnected.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/desktop.c     |  10 ++-
+ src/layer-shell.c |  16 ++--
+ src/meson.build   |   2 +
+ src/one-panel.c   | 175 +++++++++++++++++++++++++++++++++++++++
+ src/one-panel.h   |  24 ++++++
+ src/output.c      | 204 ++++++++++++++++++++++++++++++++++++++++++++--
+ src/output.h      |  11 +++
+ src/seat.c        |  33 ++++++++
+ src/view.c        |  31 +++++--
+ 9 files changed, 486 insertions(+), 20 deletions(-)
+ create mode 100644 src/one-panel.c
+ create mode 100644 src/one-panel.h
+
+diff --git a/src/desktop.c b/src/desktop.c
+index f377422..f7fb278 100644
+--- a/src/desktop.c
++++ b/src/desktop.c
+@@ -359,8 +359,7 @@ phoc_desktop_view_check_visibility (PhocDesktop *self, PhocView *view)
+   /* On an output made of two panels maximized means one panel (view.c), so
+    * a maximized window hides only what is under it on its own panel: the
+    * window on the other panel stays in sight beside it. */
+-  PhocOutputConfig *oc = phoc_config_get_output (phoc_server_get_config (phoc_server_get_default ()),
+-                                                 output);
++  PhocOutputConfig *oc = phoc_output_get_seam_config (output);
+   if (oc && oc->seam > 0) {
+     struct wlr_box view_box;
+ 
+@@ -1472,7 +1471,12 @@ phoc_desktop_update_panels_taken (PhocDesktop *self, PhocOutput *output)
+   if (wl_list_length (&self->outputs) != 1)
+     return;
+ 
+-  oc = phoc_config_get_output (phoc_server_get_config (phoc_server_get_default ()), output);
++  if (phoc_output_is_one_panel (output)) {
++    phoc_phosh_private_set_panels_taken (priv->phosh, 0);
++    return;
++  }
++
++  oc = phoc_output_get_seam_config (output);
+   if (!oc || oc->seam <= 0)
+     return;
+ 
+diff --git a/src/layer-shell.c b/src/layer-shell.c
+index 992f242..f15f2a4 100644
+--- a/src/layer-shell.c
++++ b/src/layer-shell.c
+@@ -207,11 +207,15 @@ arrange_layer (PhocOutput                     *output,
+       box.y -= state->margin.bottom;
+     }
+     if (box.width < 0 || box.height < 0) {
+-      g_warning_once ("Layer surface '%s' has negative bounds %dx%d - ignoring",
+-                      layer_surface->layer_surface->namespace ?: "<unknown>",
+-                      box.width, box.height);
+-      /* The layer surface never gets configured, hence the client sees a protocol error */
+-      continue;
++      /* A margin made for an output that has shrunk since, as when a bar on the
++       * far panel is made just as the display is folded to one. Never
++       * configured, its client would be thrown out for drawing on it all the
++       * same; and it is about to hear of the output's new size. */
++      g_debug ("Layer surface '%s' has negative bounds %dx%d",
++               layer_surface->layer_surface->namespace ?: "<unknown>",
++               box.width, box.height);
++      box.width = MAX (box.width, 1);
++      box.height = MAX (box.height, 1);
+     }
+ 
+     /* Apply */
+@@ -301,7 +305,7 @@ update_panel_bottom (PhocOutput *output)
+   int bottom[2] = { 0, 0 };
+   int width, height;
+ 
+-  oc = phoc_config_get_output (phoc_server_get_config (phoc_server_get_default ()), output);
++  oc = phoc_output_get_seam_config (output);
+   wlr_output_effective_resolution (output->wlr_output, &width, &height);
+ 
+   if (oc && oc->seam > 0) {
+diff --git a/src/meson.build b/src/meson.build
+index 3b413ff..d321504 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -74,6 +74,8 @@ sources = files(
+   'layer-shell-effects.c',
+   'layout-transaction.c',
+   'layout-transaction.h',
++  'one-panel.c',
++  'one-panel.h',
+   'output.c',
+   'output.h',
+   'output-shield.c',
+diff --git a/src/one-panel.c b/src/one-panel.c
+new file mode 100644
+index 0000000..4cc392a
+--- /dev/null
++++ b/src/one-panel.c
+@@ -0,0 +1,175 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * One panel of a display made of two, used as if it were the whole display:
++ * the output has the size of that panel, what is drawn goes to where the
++ * panel is in the display's real buffer, and touches are read from there.
++ */
++
++#include "one-panel.h"
++
++#include <math.h>
++#include <pixman.h>
++#include <wlr/render/interface.h>
++#include <wlr/render/wlr_texture.h>
++
++typedef struct {
++  struct wlr_render_pass  base;
++  struct wlr_render_pass *inner;
++  struct wlr_box          panel;
++} PhocPanelPass;
++
++
++/* Moves a clip to the panel and keeps it inside */
++static void
++panel_clip (PhocPanelPass *self, const pixman_region32_t *in, pixman_region32_t *out)
++{
++  if (in) {
++    pixman_region32_init (out);
++    pixman_region32_copy (out, (pixman_region32_t *)in);
++    pixman_region32_translate (out, self->panel.x, self->panel.y);
++    pixman_region32_intersect_rect (out, out, self->panel.x, self->panel.y,
++                                    self->panel.width, self->panel.height);
++  } else {
++    pixman_region32_init_rect (out, self->panel.x, self->panel.y,
++                               self->panel.width, self->panel.height);
++  }
++}
++
++
++static bool
++panel_pass_submit (struct wlr_render_pass *pass)
++{
++  PhocPanelPass *self = wl_container_of (pass, self, base);
++  bool ok = wlr_render_pass_submit (self->inner);
++
++  g_free (self);
++  return ok;
++}
++
++
++static void
++panel_pass_add_texture (struct wlr_render_pass                  *pass,
++                        const struct wlr_render_texture_options *options)
++{
++  PhocPanelPass *self = wl_container_of (pass, self, base);
++  struct wlr_render_texture_options moved = *options;
++  pixman_region32_t clip;
++
++  if (wlr_box_empty (&moved.dst_box)) {
++    moved.dst_box.width = options->texture->width;
++    moved.dst_box.height = options->texture->height;
++  }
++  moved.dst_box.x += self->panel.x;
++  moved.dst_box.y += self->panel.y;
++  panel_clip (self, options->clip, &clip);
++  moved.clip = &clip;
++  wlr_render_pass_add_texture (self->inner, &moved);
++  pixman_region32_fini (&clip);
++}
++
++
++static void
++panel_pass_add_rect (struct wlr_render_pass *pass, const struct wlr_render_rect_options *options)
++{
++  PhocPanelPass *self = wl_container_of (pass, self, base);
++  struct wlr_render_rect_options moved = *options;
++  pixman_region32_t clip;
++
++  if (wlr_box_empty (&moved.box)) {
++    moved.box = self->panel;
++  } else {
++    moved.box.x += self->panel.x;
++    moved.box.y += self->panel.y;
++  }
++  panel_clip (self, options->clip, &clip);
++  moved.clip = &clip;
++  wlr_render_pass_add_rect (self->inner, &moved);
++  pixman_region32_fini (&clip);
++}
++
++
++static const struct wlr_render_pass_impl panel_pass_impl = {
++  .submit = panel_pass_submit,
++  .add_texture = panel_pass_add_texture,
++  .add_rect = panel_pass_add_rect,
++};
++
++
++/**
++ * phoc_panel_pass_new:
++ * @inner: The pass that draws on the buffer of the whole display
++ * @panel: Where the panel is in that buffer
++ *
++ * Returns: A pass to draw on that panel only, its origin the panel's corner.
++ * Submitting it submits and ends @inner.
++ */
++struct wlr_render_pass *
++phoc_panel_pass_new (struct wlr_render_pass *inner, const struct wlr_box *panel)
++{
++  PhocPanelPass *self = g_new0 (PhocPanelPass, 1);
++
++  wlr_render_pass_init (&self->base, &panel_pass_impl);
++  self->inner = inner;
++  self->panel = *panel;
++
++  return &self->base;
++}
++
++
++static gboolean
++map_axis (double *v, double full, double start, double length, gboolean clamp)
++{
++  double mapped;
++
++  if (isnan (*v))               /* a pen says only what changed */
++    return TRUE;
++
++  mapped = (*v * full - start) / length;
++  if (mapped < 0.0 || mapped > 1.0) {
++    if (!clamp)
++      return FALSE;
++    mapped = CLAMP (mapped, 0.0, 1.0);
++  }
++  *v = mapped;
++  return TRUE;
++}
++
++
++/**
++ * phoc_panel_map_position:
++ * @panel: The panel in the untransformed display
++ * @full_width: The untransformed display's width
++ * @full_height: The untransformed display's height
++ * @transform: How the output is turned
++ * @clamp: Whether a position beside the panel is moved to its edge
++ * @x: (inout): Position on the turned display, 0 to 1. Can be NAN.
++ * @y: (inout): Position on the turned display, 0 to 1. Can be NAN.
++ *
++ * The digitizer spans the whole display. Makes a position on it one on the
++ * panel.
++ *
++ * Returns: %FALSE if the position isn't on the panel. @x and @y are undefined then.
++ */
++gboolean
++phoc_panel_map_position (const struct wlr_box     *panel,
++                         int                       full_width,
++                         int                       full_height,
++                         enum wl_output_transform  transform,
++                         gboolean                  clamp,
++                         double                   *x,
++                         double                   *y)
++{
++  struct wlr_box turned;
++
++  wlr_box_transform (&turned, panel, transform, full_width, full_height);
++  if (transform & WL_OUTPUT_TRANSFORM_90) {
++    int tmp = full_width;
++
++    full_width = full_height;
++    full_height = tmp;
++  }
++
++  return map_axis (x, full_width, turned.x, turned.width, clamp) &&
++    map_axis (y, full_height, turned.y, turned.height, clamp);
++}
+diff --git a/src/one-panel.h b/src/one-panel.h
+new file mode 100644
+index 0000000..cead044
+--- /dev/null
++++ b/src/one-panel.h
+@@ -0,0 +1,24 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#pragma once
++
++#include <glib.h>
++#include <wlr/interfaces/wlr_output.h>
++#include <wlr/render/pass.h>
++#include <wlr/util/box.h>
++
++G_BEGIN_DECLS
++
++struct wlr_render_pass *phoc_panel_pass_new     (struct wlr_render_pass *inner,
++                                                 const struct wlr_box   *panel);
++gboolean                phoc_panel_map_position (const struct wlr_box     *panel,
++                                                 int                       full_width,
++                                                 int                       full_height,
++                                                 enum wl_output_transform  transform,
++                                                 gboolean                  clamp,
++                                                 double                   *x,
++                                                 double                   *y);
++
++G_END_DECLS
+diff --git a/src/output.c b/src/output.c
+index 6083c88..4580e35 100644
+--- a/src/output.c
++++ b/src/output.c
+@@ -27,6 +27,7 @@
+ #include "layer-shell.h"
+ #include "layer-shell-effects.h"
+ #include "layout-transaction.h"
++#include "one-panel.h"
+ #include "output.h"
+ #include "output-shield.h"
+ #include "render.h"
+@@ -80,6 +81,14 @@ typedef struct _PhocOutputPrivate {
+   PhocLayoutTransaction *transaction;
+   gboolean               modeset_shield;
+ 
++  /* The size the output came up with: the whole display */
++  int                    full_width;
++  int                    full_height;
++  guint                  clear_frames;
++  gboolean               one_panel;
++  /* The buffer being committed for one panel (android) */
++  struct wlr_buffer     *panel_buffer;
++
+   GSList                *debug_damage;
+ } PhocOutputPrivate;
+ 
+@@ -451,6 +460,128 @@ count_surface_iterator (PhocOutput         *output,
+ }
+ 
+ 
++/**
++ * phoc_output_is_one_panel:
++ * @self: The output
++ *
++ * Whether an output made of two panels with a hinge between them (a
++ * `tiling-seam` in its configuration) was given a mode as wide as one of
++ * them. It is an ordinary display then, the size of a panel: the one on the
++ * right. The Surface Duo, folded back on itself.
++ */
++gboolean
++phoc_output_is_one_panel (PhocOutput *self)
++{
++  PhocOutputPrivate *priv = phoc_output_get_instance_private (self);
++  PhocOutputConfig *oc;
++  int seam;
++
++  if (!priv->full_width || self->wlr_output->width >= priv->full_width ||
++      self->wlr_output->height != priv->full_height)
++    return FALSE;
++
++  oc = phoc_config_get_output (phoc_server_get_config (phoc_server_get_default ()), self);
++  if (!oc || oc->seam <= 0)
++    return FALSE;
++
++  seam = (int) (oc->seam * priv->full_width + 0.5);
++  return self->wlr_output->width == (priv->full_width - seam) / 2;
++}
++
++/**
++ * phoc_output_get_seam_config:
++ * @self: The output
++ *
++ * Returns:(nullable): The output's configuration, for its `tiling-seam`. %NULL
++ * while only one of the panels is used as then there's no seam.
++ */
++PhocOutputConfig *
++phoc_output_get_seam_config (PhocOutput *self)
++{
++  if (phoc_output_is_one_panel (self))
++    return NULL;
++
++  return phoc_config_get_output (phoc_server_get_config (phoc_server_get_default ()), self);
++}
++
++/* Where the panel in use is on the whole display */
++static struct wlr_box
++get_panel (PhocOutput *self)
++{
++  PhocOutputPrivate *priv = phoc_output_get_instance_private (self);
++
++  return (struct wlr_box) {
++    .x = priv->full_width - self->wlr_output->width,
++    .width = self->wlr_output->width,
++    .height = self->wlr_output->height,
++  };
++}
++
++/**
++ * phoc_output_map_to_panel:
++ * @self: The output
++ * @clamp: Whether to move a position off the panel to its edge
++ * @x:(inout): The position on the digitizer, 0 to 1
++ * @y:(inout): The position on the digitizer, 0 to 1
++ *
++ * While the output is one panel only, turns a position on the digitizer, that
++ * spans both, into one on the output.
++ *
++ * Returns: %FALSE if the position is on the panel not in use
++ */
++gboolean
++phoc_output_map_to_panel (PhocOutput *self, gboolean clamp, double *x, double *y)
++{
++  PhocOutputPrivate *priv = phoc_output_get_instance_private (self);
++  struct wlr_box panel;
++
++  if (!phoc_output_is_one_panel (self))
++    return TRUE;
++
++  panel = get_panel (self);
++  return phoc_panel_map_position (&panel, priv->full_width, priv->full_height,
++                                  self->wlr_output->transform, clamp, x, y);
++}
++
++/*
++ * The android renderer draws on one surface, the size of the whole display,
++ * bound to the buffers of the output's swapchain. A new mode destroys that
++ * swapchain, so it's taken away before and put back after. With one panel it
++ * then says to be of that size, as the output looks at nothing else.
++ */
++static struct wlr_swapchain *
++take_swapchain (PhocOutput *self)
++{
++  if (!wlr_renderer_is_android (self->wlr_output->renderer))
++    return NULL;
++
++  return g_steal_pointer (&self->wlr_output->swapchain);
++}
++
++
++static void
++put_swapchain (PhocOutput *self, struct wlr_swapchain *swapchain)
++{
++  struct wlr_output *wlr_output = self->wlr_output;
++
++  if (!swapchain)
++    return;
++
++  g_clear_pointer (&wlr_output->swapchain, wlr_swapchain_destroy);
++  wlr_output->swapchain = swapchain;
++  swapchain->width = wlr_output->width;
++  swapchain->height = wlr_output->height;
++  for (int i = 0; i < WLR_SWAPCHAIN_CAP; i++) {
++    struct wlr_buffer *buffer = swapchain->slots[i].buffer;
++
++    if (buffer) {
++      buffer->width = wlr_output->width;
++      buffer->height = wlr_output->height;
++    }
++  }
++}
++
++
+ PHOC_TRACE_NO_INLINE static bool
+ scan_out_fullscreen_view (PhocOutput *self, PhocView *view, struct wlr_output_state *pending)
+ {
+@@ -590,6 +721,7 @@ phoc_output_draw (PhocOutput *self)
+   int buffer_age;
+   PhocRenderContext render_context;
+   struct wlr_buffer *buffer;
++  gboolean one_panel, committed;
+   struct wlr_render_pass *render_pass;
+   struct wlr_output_state pending = { 0 };
+ 
+@@ -609,12 +741,18 @@ phoc_output_draw (PhocOutput *self)
+   if (G_UNLIKELY (priv->gamma_lut_changed))
+     phoc_output_set_gamma_lut (self, &pending);
+ 
+-  get_frame_damage (self, &frame_damage);
+-  wlr_output_state_set_damage (&pending, &frame_damage);
+-  pixman_region32_fini (&frame_damage);
++  /* One panel of a display whose buffer always is the whole of it */
++  one_panel = wlr_renderer_is_android (wlr_output->renderer) && phoc_output_is_one_panel (self);
++
++  /* The damage is the panel's, the buffer is not: none said is all of it */
++  if (!one_panel) {
++    get_frame_damage (self, &frame_damage);
++    wlr_output_state_set_damage (&pending, &frame_damage);
++    pixman_region32_fini (&frame_damage);
++  }
+ 
+   /* Check if we can delegate the fullscreen surface to the output */
+-  if (self->fullscreen_view)
++  if (self->fullscreen_view && !one_panel)
+     scanned_out = scan_out_fullscreen_view (self, self->fullscreen_view, &pending);
+ 
+   if (scanned_out)
+@@ -627,15 +765,36 @@ phoc_output_draw (PhocOutput *self)
+   if (!buffer)
+     goto out;
+ 
++  /* Drawn to it is as large as it really is */
++  if (one_panel)
++    buffer->width = priv->full_width;
++
+   if (wlr_renderer_is_android(wlr_output->renderer))
+     buffer_age = wlr_renderer_get_buffer_age (wlr_output->renderer, buffer);
+ 
+   render_pass = wlr_renderer_begin_buffer_pass_for_output (wlr_output->renderer, buffer, NULL, (void*)wlr_output);
+   if (!render_pass) {
++    if (one_panel)
++      buffer->width = wlr_output->width;
+     wlr_buffer_unlock (buffer);
+     goto out;
+   }
+ 
++  if (one_panel) {
++    struct wlr_box panel = get_panel (self);
++
++    /* Nothing is left on the other panel, in any of the buffers */
++    if (priv->clear_frames) {
++      priv->clear_frames--;
++      wlr_render_pass_add_rect (render_pass, &(struct wlr_render_rect_options){
++        .box = { .width = panel.x, .height = panel.height },
++        .color = { .a = 1.0 },
++        .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
++      });
++    }
++    render_pass = phoc_panel_pass_new (render_pass, &panel);
++  }
++
+   pixman_region32_init (&buffer_damage);
+   wlr_damage_ring_get_buffer_damage (&self->damage_ring, buffer_age, &buffer_damage);
+ 
+@@ -649,7 +808,10 @@ phoc_output_draw (PhocOutput *self)
+ 
+   pixman_region32_fini (&buffer_damage);
+ 
+-  if (!wlr_render_pass_submit (render_pass)) {
++  bool submitted = wlr_render_pass_submit (render_pass);
++  if (one_panel)
++    buffer->width = wlr_output->width;
++  if (!submitted) {
+     /* Rerender in case of failure */
+     wlr_damage_ring_add_whole (&self->damage_ring);
+     wlr_buffer_unlock (buffer);
+@@ -659,7 +821,14 @@ phoc_output_draw (PhocOutput *self)
+   wlr_output_state_set_buffer (&pending, buffer);
+   wlr_buffer_unlock (buffer);
+ 
+-  if (!wlr_output_commit_state (wlr_output, &pending))
++  if (one_panel)
++    priv->panel_buffer = buffer;
++  committed = wlr_output_commit_state (wlr_output, &pending);
++  if (one_panel) {
++    buffer->width = wlr_output->width;
++    priv->panel_buffer = NULL;
++  }
++  if (!committed)
+     goto out;
+ 
+   wlr_damage_ring_rotate (&self->damage_ring);
+@@ -754,6 +923,24 @@ phoc_output_handle_commit (struct wl_listener *listener, void *data)
+   PhocOutputPrivate *priv = phoc_output_get_instance_private (self);
+   struct wlr_output_event_commit *event = data;
+ 
++  /* Whoever wants to copy the output is told next, and would have the renderer
++   * read the buffer from its left edge, the dark panel. Too small to hold what
++   * they want, the copy fails instead. */
++  if (priv->panel_buffer && event->state->buffer == priv->panel_buffer)
++    priv->panel_buffer->width = 0;
++
++  if (event->state->committed & WLR_OUTPUT_STATE_MODE) {
++    gboolean one_panel = phoc_output_is_one_panel (self);
++
++    if (one_panel != priv->one_panel) {
++      g_message ("Output '%s' is now %s", self->wlr_output->name,
++                 one_panel ? "one panel" : "the whole display");
++      priv->one_panel = one_panel;
++      self->one_panel_serial++;
++      priv->clear_frames = 5;
++    }
++  }
++
+   if (event->state->committed & (WLR_OUTPUT_STATE_MODE |
+                                  WLR_OUTPUT_STATE_SCALE |
+                                  WLR_OUTPUT_STATE_TRANSFORM)) {
+@@ -1048,6 +1235,8 @@ phoc_output_initable_init (GInitable    *initable,
+   phoc_output_fill_state (self, output_config, &pending);
+ 
+   wlr_output_commit_state (self->wlr_output, &pending);
++  priv->full_width = self->wlr_output->width;
++  priv->full_height = self->wlr_output->height;
+   wlr_output_layout_get_box (self->desktop->layout, self->wlr_output, &output_box);
+   self->lx = output_box.x;
+   self->ly = output_box.y;
+@@ -1836,6 +2025,7 @@ output_manager_apply_config (PhocDesktop                        *desktop,
+     PhocOutput *output = PHOC_OUTPUT (wlr_output->data);
+     struct wlr_output_state pending;
+     struct wlr_box output_box;
++    struct wlr_swapchain *swapchain;
+ 
+     if (!config_head->state.enabled)
+       continue;
+@@ -1860,7 +2050,9 @@ output_manager_apply_config (PhocDesktop                        *desktop,
+                              wlr_output,
+                              config_head->state.x,
+                              config_head->state.y);
++      swapchain = take_swapchain (output);
+       ok &= wlr_output_commit_state (wlr_output, &pending);
++      put_swapchain (output, swapchain);
+ 
+       if (output->fullscreen_view)
+         phoc_view_set_fullscreen (output->fullscreen_view, true, output);
+diff --git a/src/output.h b/src/output.h
+index d31d944..6aa31ac 100644
+--- a/src/output.h
++++ b/src/output.h
+@@ -34,6 +34,8 @@ typedef enum _PhocOutputScaleFilter {
+ } PhocOutputScaleFilter;
+ 
+ 
++typedef struct _PhocOutputConfig PhocOutputConfig;
++
+ typedef struct {
+   gint64            when;
+   pixman_region32_t region;
+@@ -64,6 +66,8 @@ struct _PhocOutput {
+    * only - the keyboard, one panel wide - reserves at that panel's bottom,
+    * left and right panel, in layout pixels */
+   int                       panel_bottom[2];
++  /* Goes up whenever the output starts or stops being one panel only */
++  guint                     one_panel_serial;
+   int                       lx, ly;
+ 
+   struct wl_listener        commit;
+@@ -76,6 +80,13 @@ struct _PhocOutput {
+ PhocOutput *phoc_output_new (PhocDesktop       *desktop,
+                              struct wlr_output *wlr_output,
+                              GError           **error);
++gboolean    phoc_output_is_one_panel                 (PhocOutput *self);
++PhocOutputConfig *
++            phoc_output_get_seam_config              (PhocOutput *self);
++gboolean    phoc_output_map_to_panel                 (PhocOutput *self,
++                                                      gboolean    clamp,
++                                                      double     *x,
++                                                      double     *y);
+ /**
+  * PhocSurfaceIterator:
+  * @self: The output
+diff --git a/src/seat.c b/src/seat.c
+index 1430454..f9d3888 100644
+--- a/src/seat.c
++++ b/src/seat.c
+@@ -211,6 +211,20 @@ on_switch_toggled (PhocSeat *self, gboolean state, PhocSwitch *switch_)
+ }
+ 
+ 
++/* The output a touch screen or tablet is on */
++static PhocOutput *
++get_input_output (struct wlr_input_device *device)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocOutput *output = g_hash_table_lookup (desktop->input_output_map, device->name);
++
++  if (!output && wl_list_length (&desktop->outputs) == 1)
++    output = wl_container_of (desktop->outputs.next, output, link);
++
++  return output;
++}
++
++
+ static void
+ handle_touch_down (struct wl_listener *listener, void *data)
+ {
+@@ -224,6 +238,10 @@ handle_touch_down (struct wl_listener *listener, void *data)
+              output->wlr_output->name);
+     return;
+   }
++  output = get_input_output (&event->touch->base);
++  if (output && !phoc_output_map_to_panel (output, FALSE, &event->x, &event->y))
++    return;
++
+   phoc_seat_notify_activity (cursor->seat);
+   phoc_cursor_handle_touch_down (cursor, event);
+ }
+@@ -249,9 +267,15 @@ handle_touch_motion (struct wl_listener *listener, void *data)
+   PhocCursor *cursor = wl_container_of (listener, cursor, touch_motion);
+   struct wlr_touch_motion_event *event = data;
+ 
++  PhocOutput *output;
++
+   if (!phoc_cursor_is_active_touch_id (cursor, event->touch_id))
+     return;
+ 
++  output = get_input_output (&event->touch->base);
++  if (output)
++    phoc_output_map_to_panel (output, TRUE, &event->x, &event->y);
++
+   phoc_cursor_handle_touch_motion (cursor, event);
+   phoc_seat_notify_activity (cursor->seat);
+ }
+@@ -270,10 +294,19 @@ handle_tablet_tool_position (PhocCursor             *cursor,
+ {
+   PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
+   struct wlr_input_device *device = phoc_input_device_get_device (PHOC_INPUT_DEVICE (tablet));
++  PhocOutput *output;
+ 
+   if (!change_x && !change_y)
+     return;
+ 
++  output = get_input_output (device);
++  if (output && !phoc_output_map_to_panel (output, FALSE, &x, &y)) {
++    PhocTabletTool *phoc_tool = tool->data;
++
++    wlr_tablet_v2_tablet_tool_notify_proximity_out (phoc_tool->tablet_v2_tool);
++    return;
++  }
++
+   switch (tool->type) {
+   case WLR_TABLET_TOOL_TYPE_MOUSE:
+     /* They are 0 either way when they weren't modified */
+diff --git a/src/view.c b/src/view.c
+index 97b30cb..c473b50 100644
+--- a/src/view.c
++++ b/src/view.c
+@@ -73,6 +73,7 @@ typedef struct _PhocViewPrivate {
+   gboolean       panel_fullscreen_restore;
+   /* ...and which physical half (0, 1) the view stood on, under which transform */
+   gboolean       seam_known;
++  guint          seam_serial;
+   int            seam_half;
+   enum wl_output_transform seam_transform;
+ 
+@@ -802,7 +803,11 @@ get_panel_box (PhocView               *self,
+   /* An output made of two panels with a hinge between them (a `tiling-seam`
+    * in its configuration): the halves stop short of the hinge, which sits in
+    * the middle of the output, rather than each reaching half way into it. */
+-  oc = phoc_config_get_output (phoc_server_get_config (phoc_server_get_default ()), output);
++  if (phoc_output_is_one_panel (output)) {
++    *box = usable_area;
++    return TRUE;
++  }
++  oc = phoc_output_get_seam_config (output);
+   if (oc && oc->seam > 0 && output_box.height > output_box.width) {
+     /* Turned a quarter the panels are stacked: "left" is the upper one. What
+      * reserves the bottom there spans the output and is in usable_area. */
+@@ -1304,7 +1309,7 @@ view_center (PhocView *view, PhocOutput *output)
+    * in its configuration): a new view is centred on the panel that was
+    * touched last - the one its launcher was tapped on - and made no wider
+    * than that panel, instead of being centred on the hinge across both. */
+-  oc = phoc_config_get_output (phoc_server_get_config (phoc_server_get_default ()), output);
++  oc = phoc_output_get_seam_config (output);
+   if (oc && oc->seam > 0 && usable_area.width <= usable_area.height) {
+     /* stacked: the same, between the upper and the lower panel */
+     struct wlr_box output_box;
+@@ -1492,7 +1497,20 @@ view_seam_side (PhocView *self, PhocOutput *output, PhocViewTileDirection *dir)
+   double centre, middle;
+   gboolean stacked;
+ 
+-  oc = phoc_config_get_output (phoc_server_get_config (phoc_server_get_default ()), output);
++  /* Only one panel in use: every window is on it. Which one it was on is kept
++   * for when both are, and a window opened meanwhile stays on this one. */
++  if (phoc_output_is_one_panel (output)) {
++    *dir = PHOC_VIEW_TILE_RIGHT;
++    if (!priv->seam_known && phoc_view_is_mapped (self)) {
++      priv->seam_known = TRUE;
++      priv->seam_half = 1;
++      priv->seam_transform = output->wlr_output->transform;
++      priv->seam_serial = output->one_panel_serial;
++    }
++    return TRUE;
++  }
++
++  oc = phoc_output_get_seam_config (output);
+   if (!oc || oc->seam <= 0)
+     return FALSE;
+ 
+@@ -1526,8 +1544,10 @@ view_seam_side (PhocView *self, PhocOutput *output, PhocViewTileDirection *dir)
+   if (!phoc_view_is_mapped (self))
+     return TRUE;
+ 
+-  /* Turned since it was placed: the half it stood on, until it has got there */
+-  if (priv->seam_known && priv->seam_transform != output->wlr_output->transform) {
++  /* Turned since it was placed, or only one panel used since: the half it stood
++   * on, until it has got there */
++  if (priv->seam_known && (priv->seam_transform != output->wlr_output->transform ||
++                           priv->seam_serial != output->one_panel_serial)) {
+     PhocViewTileDirection side = seam_half_to_side (output, priv->seam_half);
+ 
+     if (side != *dir) {
+@@ -1537,6 +1557,7 @@ view_seam_side (PhocView *self, PhocOutput *output, PhocViewTileDirection *dir)
+   }
+   priv->seam_known = TRUE;
+   priv->seam_transform = output->wlr_output->transform;
++  priv->seam_serial = output->one_panel_serial;
+   priv->seam_half = seam_half_to_side (output, 0) == *dir ? 0 : 1;
+ 
+   return TRUE;
+-- 
+2.43.0
+

@@ -1,0 +1,144 @@
+From 97b020d6eac9b42369d11617d174480b0d1d189f Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:50:17 -0500
+Subject: [PATCH 23/23] cursor: let go of a surface that is destroyed while
+ dragged
+
+A finger can still be on a draggable layer surface when its client destroys it,
+as when the shell makes its bars anew for a display that was turned or folded.
+The cursor kept its pointer and the rest of the drag used freed memory.
+
+Also, what was touched can be gone with nothing in its place: ignore the motion
+rather than ask a missing surface for its resource.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/cursor.c              | 25 +++++++++++++++++++++++++
+ src/cursor.h              |  4 ++++
+ src/layer-shell-effects.c | 24 ++++++++++++++++++++++++
+ 3 files changed, 53 insertions(+)
+
+diff --git a/src/cursor.c b/src/cursor.c
+index f961c5d..fe048e3 100644
+--- a/src/cursor.c
++++ b/src/cursor.c
+@@ -1039,6 +1039,27 @@ on_drag_begin (PhocGesture *gesture, double lx, double ly, PhocCursor *self)
+ }
+ 
+ 
++/**
++ * phoc_cursor_forget_drag_surface:
++ * @self: The cursor
++ * @drag_surface: The draggable layer surface that is going away
++ *
++ * A surface can be destroyed with a finger still on it, as when the shell makes
++ * its bars anew for a display that was turned. The rest of that drag goes nowhere.
++ */
++void
++phoc_cursor_forget_drag_surface (PhocCursor *self, PhocDraggableLayerSurface *drag_surface)
++{
++  PhocCursorPrivate *priv;
++
++  g_assert (PHOC_IS_CURSOR (self));
++  priv = phoc_cursor_get_instance_private (self);
++
++  if (priv->drag_surface == drag_surface)
++    priv->drag_surface = NULL;
++}
++
++
+ static void
+ on_drag_update (PhocGesture *gesture, double off_x, double off_y, PhocCursor *self)
+ {
+@@ -1678,6 +1699,10 @@ phoc_cursor_handle_touch_motion (PhocCursor                    *self,
+       }
+     }
+ 
++    /* What was touched is no longer shown and there's nothing in its place */
++    if (!surface)
++      return;
++
+     if (found) {
+       struct wlr_surface *sub = surface;
+       while (sub) {
+diff --git a/src/cursor.h b/src/cursor.h
+index 700a464..f3d0d46 100644
+--- a/src/cursor.h
++++ b/src/cursor.h
+@@ -48,6 +48,8 @@ typedef enum {
+ 
+ typedef struct _PhocSeatView PhocSeatView;
+ 
++typedef struct _PhocDraggableLayerSurface PhocDraggableLayerSurface;
++
+ /* TODO: we keep the struct public due to the list links and
+    notifiers but we should avoid other member access */
+ typedef struct _PhocCursor {
+@@ -126,6 +128,8 @@ void        phoc_cursor_handle_event             (PhocCursor
+                                                   gpointer                                event,
+                                                   gsize                                   size);
+ 
++void        phoc_cursor_forget_drag_surface      (PhocCursor                             *self,
++                                                  PhocDraggableLayerSurface              *drag_surface);
+ void        phoc_cursor_add_gesture              (PhocCursor                             *self,
+                                                   PhocGesture                            *gesture);
+ GSList     *phoc_cursor_get_gestures             (PhocCursor                             *self);
+diff --git a/src/layer-shell-effects.c b/src/layer-shell-effects.c
+index d4c2fa4..b2dabc2 100644
+--- a/src/layer-shell-effects.c
++++ b/src/layer-shell-effects.c
+@@ -9,6 +9,9 @@
+ #define G_LOG_DOMAIN "phoc-layer-shell-effects"
+ 
+ #include "phoc-config.h"
++#include "cursor.h"
++#include "input.h"
++#include "seat.h"
+ #include "layer-shell.h"
+ #include "layer-shell-effects.h"
+ #include "phoc-animation.h"
+@@ -432,6 +435,24 @@ phoc_stacked_layer_surface_from_resource (struct wl_resource *resource)
+ 
+ 
+ 
++/* Whoever is dragging the surface must let go of it */
++static void
++forget_drag_surface (PhocDraggableLayerSurface *drag_surface)
++{
++  PhocInput *input = phoc_server_get_input (phoc_server_get_default ());
++
++  if (!input)
++    return;
++
++  for (GSList *l = phoc_input_get_seats (input); l; l = l->next) {
++    PhocCursor *cursor = phoc_seat_get_cursor (PHOC_SEAT (l->data));
++
++    if (cursor)
++      phoc_cursor_forget_drag_surface (cursor, drag_surface);
++  }
++}
++
++
+ static void
+ phoc_draggable_layer_surface_destroy (PhocDraggableLayerSurface *drag_surface)
+ {
+@@ -441,6 +462,8 @@ phoc_draggable_layer_surface_destroy (PhocDraggableLayerSurface *drag_surface)
+     return;
+ 
+   g_debug ("Destroying draggable_layer_surface %p (res %p)", drag_surface, drag_surface->resource);
++  forget_drag_surface (drag_surface);
++
+   layer_shell_effects = PHOC_LAYER_SHELL_EFFECTS (drag_surface->layer_shell_effects);
+   g_assert (PHOC_IS_LAYER_SHELL_EFFECTS (layer_shell_effects));
+ 
+@@ -591,6 +614,7 @@ draggable_layer_surface_handle_destroy (struct wl_listener *listener, void *data
+   wl_list_remove (&drag_surface->layer_surface_handle_destroy.link);
+ 
+   /* The layer-surface is unusable for us now */
++  forget_drag_surface (drag_surface);
+   drag_surface->layer_surface = NULL;
+ }
+ 
+-- 
+2.43.0
+

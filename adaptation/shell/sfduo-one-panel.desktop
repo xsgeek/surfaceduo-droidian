@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Surface Duo one panel
+Comment=Folded back on itself, uses only the panel with the camera
+Exec=/usr/local/bin/sfduo-one-panel
+Icon=phone-symbolic
+Terminal=false
+NoDisplay=true

@@ -1,0 +1,207 @@
+#!/usr/bin/python3
+"""sfduo-one-panel: folded back on itself, the Duo is a phone with one screen.
+
+    sfduo-one-panel           run (with the session; needs sfduo-posture)
+
+Opened past 220 degrees only the right panel - the one with the camera -
+faces the user. sfduo-posture says when that is so, and the output is given the
+mode of one panel: the port's phoc then shows it on the right one, reads touch
+from there only, and everything above it sees an ordinary display of that size.
+The left panel stays black and its light is turned off. Opened again, the
+output is the whole display.
+
+Whatever goes wrong ends with both panels on: this ending, or sfduo-posture
+leaving the bus.
+"""
+import os
+import signal
+import subprocess
+import sys
+
+from gi.repository import Gio, GLib, GLibUnix
+
+OUTPUT = os.environ.get("SFDUO_OUTPUT", "HWCOMPOSER-1")
+WHOLE, ONE = "2784x1800@60", "1350x1800@60"    # two panels of 1350 and 84 of hinge
+LEAVE_BELOW = 210           # degrees; it starts past 220, so resting there it does not flicker
+WRAPPED = 10                # past 360 may read as 0: never closed without passing the rest
+TRIES = 5
+
+LIGHT = os.environ.get("SFDUO_BACKLIGHT", "/sys/class/backlight")
+DARK, LIT = LIGHT + "/panel0-backlight/", LIGHT + "/panel1-backlight/"
+
+POSTURE, POSTURE_PATH = "org.sfduo.Posture", "/org/sfduo/Posture"
+DISPLAY, DISPLAY_PATH = "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig"
+PROPS = "org.freedesktop.DBus.Properties"
+
+
+def log(message):
+    print(f"sfduo-one-panel: {message}", file=sys.stderr, flush=True)
+
+
+def set_mode(mode):
+    try:
+        done = subprocess.run(["wlr-randr", "--output", OUTPUT, "--custom-mode", mode],
+                              capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        log(f"{mode}: {err}")
+        return False
+    if done.returncode:
+        log(f"{mode}: {done.stderr.strip()[:200]}")
+    return done.returncode == 0
+
+
+def level(panel):
+    try:
+        with open(panel + "brightness") as fp:
+            return int(fp.read())
+    except (OSError, ValueError):
+        return None
+
+
+def set_level(panel, value):
+    try:
+        with open(panel + "brightness", "w") as fp:
+            fp.write(str(value))
+    except OSError as err:
+        log(f"brightness: {err}")
+
+
+class OnePanel:
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.want = False           # one panel, going by the hinge
+        self.is_one = None          # what the output was last given; None: unknown
+        self.tries = 0
+        self.retry = None
+        self.dark = self.get(DISPLAY, DISPLAY_PATH, "PowerSaveMode") not in (0, None)
+        self.watch_light()
+        for name, path, callback in ((POSTURE, POSTURE_PATH, self.on_posture),
+                                     (DISPLAY, DISPLAY_PATH, self.on_display)):
+            self.bus.signal_subscribe(name, PROPS, "PropertiesChanged", path, name,
+                                      Gio.DBusSignalFlags.NONE, callback)
+        Gio.bus_watch_name_on_connection(self.bus, POSTURE, Gio.BusNameWatcherFlags.NONE,
+                                         lambda *_a: self.on_angle(self.get(POSTURE, POSTURE_PATH, "Raw"),
+                                                                   self.get(POSTURE, POSTURE_PATH, "Posture")),
+                                         self.on_posture_gone)
+
+    def get(self, name, path, prop):
+        try:
+            return self.bus.call_sync(name, path, PROPS, "Get", GLib.Variant("(ss)", (name, prop)),
+                                      None, Gio.DBusCallFlags.NO_AUTO_START, 1000, None).unpack()[0]
+        except GLib.Error:
+            return None
+
+    # ---- the hinge -----------------------------------------------------------
+
+    def on_posture(self, _bus, _sender, _path, _iface, _signal, params):
+        changed = params.unpack()[1]
+        if "Raw" in changed or "Posture" in changed:
+            self.on_angle(changed.get("Raw"), changed.get("Posture"))
+
+    def on_angle(self, angle, posture):
+        want = self.want
+        if posture == "folded":     # several readings said so
+            want = True
+        elif angle is not None and WRAPPED < angle < LEAVE_BELOW:
+            want = False
+        if want != self.want or self.is_one is None:
+            self.want, self.tries = want, 0
+            self.apply()
+
+    def on_posture_gone(self, *_a):
+        if self.want:
+            log("sfduo-posture is gone: both panels")
+        self.want, self.tries = False, 0
+        if self.is_one:
+            self.apply()
+
+    # ---- the display -----------------------------------------------------------
+
+    def on_display(self, _bus, _sender, _path, _iface, _signal, params):
+        mode = params.unpack()[1].get("PowerSaveMode")
+        if mode is None:
+            return
+        self.dark = mode != 0
+        if not self.dark:           # a mode can't be set in the dark, and waking lights both
+            self.tries = 0
+            self.apply()
+            self.put_out()
+
+    def apply(self):
+        if self.retry:
+            GLib.source_remove(self.retry)
+            self.retry = None
+        if self.dark or self.want == self.is_one:
+            return
+        if self.is_one is None and not self.want:
+            self.is_one = False     # it comes up whole
+            return
+        if set_mode(ONE if self.want else WHOLE):
+            self.is_one = self.want
+            log("one panel" if self.is_one else "both panels")
+            self.put_out() if self.is_one else self.light_up()
+            return
+        self.tries += 1
+        if self.tries < TRIES:
+            self.retry = GLib.timeout_add(500, self.again)
+        else:
+            log("giving up until the hinge or the display changes")
+
+    def again(self):
+        self.retry = None
+        self.apply()
+        return GLib.SOURCE_REMOVE
+
+    # ---- the left panel's light --------------------------------------------------
+
+    def watch_light(self):
+        """The shell, its settings daemon and waking set both panels' light."""
+        try:
+            self.light = open(DARK + "actual_brightness")
+        except OSError as err:
+            log(f"no panel light to turn off: {err}")
+            self.light = None
+            return
+        self.light.read()
+        GLib.io_add_watch(self.light.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IOCondition.PRI | GLib.IOCondition.ERR, self.on_light)
+
+    def on_light(self, *_a):
+        try:
+            self.light.seek(0)
+            self.light.read()
+        except OSError:
+            pass
+        GLib.timeout_add(100, self.put_out)   # after whoever is setting it
+        return GLib.SOURCE_CONTINUE
+
+    def put_out(self):
+        if self.light and self.is_one and not self.dark and level(DARK):
+            set_level(DARK, 0)
+        return GLib.SOURCE_REMOVE
+
+    def light_up(self):
+        other = level(LIT)
+        if self.light and other:
+            set_level(DARK, other)
+
+    def stop(self):
+        if self.is_one:
+            log("ending: both panels")
+            set_mode(WHOLE)
+            self.light_up()
+
+
+def main():
+    loop = GLib.MainLoop()
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        GLibUnix.signal_add(GLib.PRIORITY_HIGH, sig, loop.quit)
+    panel = OnePanel()
+    try:
+        loop.run()
+    finally:
+        panel.stop()
+
+
+if __name__ == "__main__":
+    main()

@@ -86,7 +86,7 @@ POSTURES = [
     ("closed", -1, 10),
     ("laptop", 60, 130),
     ("flat", 150, 210),
-    ("folded", 340, 361),
+    ("folded", 221, 361),         # past 220 the left panel faces away
 ]
 HYSTERESIS = 5
 

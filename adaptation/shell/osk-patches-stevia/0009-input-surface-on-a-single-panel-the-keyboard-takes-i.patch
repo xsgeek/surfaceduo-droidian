@@ -1,0 +1,56 @@
+From f3e3431bdf62a39e2a15521a1af6cd561e186da9 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:41:21 -0500
+Subject: [PATCH] input-surface: on a single panel the keyboard takes its whole
+ width
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/phosh-osk-stevia.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/src/phosh-osk-stevia.c b/src/phosh-osk-stevia.c
+index 71de1b5..8eebf5f 100644
+--- a/src/phosh-osk-stevia.c
++++ b/src/phosh-osk-stevia.c
+@@ -292,6 +292,18 @@ seam_configured (void)
+   return read_seam () > 0.0;
+ }
+ 
++/* Folded back on itself such a display has the mode of one panel: less long for
++ * its width than the two side by side, whichever way it is turned. The Surface
++ * Duo's panels are 4:3, and 1.55 to 1 together. */
++static gboolean
++is_one_panel (GdkMonitor *monitor)
++{
++  GdkRectangle geom;
++
++  gdk_monitor_get_geometry (monitor, &geom);
++  return MAX (geom.width, geom.height) * 10 < MIN (geom.width, geom.height) * 14;
++}
++
+ /*
+  * A display made of two panels with a hinge between them (the Surface Duo:
+  * phoc's configuration names the hidden column as a `tiling-seam`, a
+@@ -322,6 +334,9 @@ panel_width_for_seam (void)
+     monitor = gdk_display_get_monitor (display, 0);
+   if (!monitor)
+     return 0;
++  if (is_one_panel (monitor))
++    return 0;           /* the keyboard spans it and the app is above */
++
+   gdk_monitor_get_geometry (monitor, &geom);
+   if (geom.width <= geom.height)
+     return 0;           /* portrait: the panels are stacked, the keyboard spans one */
+@@ -338,7 +353,7 @@ keys_height_for_seam (void)
+   GdkMonitor *monitor = gdk_display_get_monitor (gdk_display_get_default (), 0);
+   GdkRectangle geom;
+ 
+-  if (!monitor || panel_width_for_seam ())
++  if (!monitor || panel_width_for_seam () || is_one_panel (monitor))
+     return SFDUO_KEY_ROW * 4;
+ 
+   gdk_monitor_get_geometry (monitor, &geom);
+-- 
+2.43.0
+
