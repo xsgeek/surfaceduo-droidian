@@ -1,0 +1,229 @@
+From 0e36af6aab2c4139b32fee1ee5709615f02afbca Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:31:23 -0500
+Subject: [PATCH] nav-bar: a button that moves the active window to the other
+ panel
+
+Between home and the keyboard, whenever there are two panels: arrows to the
+left and right, or up and down when they are stacked. Dimmed without an active
+window. With four buttons side by side none is on the hinge, and home needs no
+place of its own beside it any more.
+---
+ protocol/phosh-private.xml | 10 ++++-
+ src/nav-bar.c              | 76 +++++++++++++++++++++++++++++++++-----
+ src/phosh-wayland.c        |  2 +-
+ 3 files changed, 76 insertions(+), 12 deletions(-)
+
+diff --git a/protocol/phosh-private.xml b/protocol/phosh-private.xml
+index 52307c9..b67164d 100644
+--- a/protocol/phosh-private.xml
++++ b/protocol/phosh-private.xml
+@@ -1,5 +1,5 @@
+ <protocol name="phosh">
+-  <interface name="phosh_private" version="8">
++  <interface name="phosh_private" version="9">
+     <description summary="Phone shell extensions">
+       Private protocol between phosh and the compositor.
+     </description>
+@@ -70,6 +70,14 @@
+       <arg name="state" type="uint" enum="shell_state" summary="Status"/>
+     </request>
+ 
++    <request name="move_to_other_panel" since="9">
++      <description summary="Move the active window to the other panel">
++        On an output made of two panels - a tiling seam between them - moves
++        the window that has the focus, and its dialogs, from the panel it's
++        on to the other one. Otherwise nothing happens.
++      </description>
++    </request>
++
+     <event name="panels_taken" since="8">
+       <description summary="Which panels of a display with a seam windows stand on">
+         On an output made of two panels - a tiling seam down its middle -
+diff --git a/src/nav-bar.c b/src/nav-bar.c
+index 545869a..af3efd3 100755
+--- a/src/nav-bar.c
++++ b/src/nav-bar.c
+@@ -25,18 +25,19 @@
+  * PhoshNavBar:
+  *
+  * A bar along the bottom of the display that is always there: back, home and
+- * the keyboard. Nothing else gets the strip it stands on - the compositor
++ * the keyboard, and on two panels a button that moves the active window to the
++ * other one. Nothing else gets the strip it stands on - the compositor
+  * places it first and everybody else above it. Pulled up it asks for the
+  * overview.
+  */
+ 
+ #define ICON_SIZE    15
+ #define PULL         20
+-#define SEAM_GAP     8          /* between the hinge and the icon beside it */
+ 
+ typedef enum {
+   BUTTON_BACK,
+   BUTTON_HOME,
++  BUTTON_MOVE,
+   BUTTON_KEYBOARD,
+   N_BUTTONS,
+ } NavButton;
+@@ -51,6 +52,7 @@ static guint signals[N_SIGNALS];
+ struct _PhoshNavBar {
+   PhoshLayerSurface            parent;
+ 
++  GtkWidget                   *buttons[N_BUTTONS];
+   GtkWidget                   *icons[N_BUTTONS];
+   GtkGesture                  *taps[N_BUTTONS];
+   GtkGesture                  *pull;
+@@ -130,16 +132,44 @@ toggle_keyboard (PhoshNavBar *self)
+ }
+ 
+ 
++static gboolean
++have_active_window (void)
++{
++  PhoshToplevelManager *manager = phosh_shell_get_toplevel_manager (phosh_shell_get_default ());
++
++  for (guint i = 0; i < phosh_toplevel_manager_get_num_toplevels (manager); i++) {
++    if (phosh_toplevel_is_activated (phosh_toplevel_manager_get_toplevel (manager, i)))
++      return TRUE;
++  }
++
++  return FALSE;
++}
++
++
++static void
++move_window (void)
++{
++  PhoshWayland *wl = phosh_wayland_get_default ();
++
++  if (phosh_wayland_get_phosh_private_version (wl) >= PHOSH_PRIVATE_MOVE_TO_OTHER_PANEL_SINCE_VERSION)
++    phosh_private_move_to_other_panel (phosh_wayland_get_phosh_private (wl));
++}
++
++
+ static gboolean
+ on_draw_icon (GtkWidget *widget, cairo_t *cr, gpointer data)
+ {
+   NavButton button = GPOINTER_TO_UINT (data);
+   PhoshOskManager *osk = phosh_shell_get_osk_manager (phosh_shell_get_default ());
+   double w = gtk_widget_get_allocated_width (widget), h = gtk_widget_get_allocated_height (widget);
++  PhoshLayoutManager *layout = phosh_shell_get_layout_manager (phosh_shell_get_default ());
++  GdkRectangle seam;
+   double alpha = 1.0;
+ 
+   if (button == BUTTON_KEYBOARD && !phosh_osk_manager_get_available (osk))
+     alpha = 0.4;
++  if (button == BUTTON_MOVE && !have_active_window ())
++    alpha = 0.4;
+ 
+   cairo_set_source_rgba (cr, 1, 1, 1, alpha);
+   cairo_set_line_width (cr, 2);
+@@ -158,6 +188,21 @@ on_draw_icon (GtkWidget *widget, cairo_t *cr, gpointer data)
+   case BUTTON_HOME:
+     cairo_rectangle (cr, -5, -5, 10, 10);
+     break;
++  case BUTTON_MOVE:
++    if (phosh_layout_manager_get_stacked_seam (layout, &seam)) {
++      /* one above the other: up on the left, down on the right */
++      cairo_matrix_t swap = { 0, 1, 1, 0, 0, 0 };
++      cairo_transform (cr, &swap);
++    }
++    for (int i = -1; i <= 1; i += 2) {
++      /* to the left above, to the right below */
++      cairo_move_to (cr, -6 * i, 3.5 * i);
++      cairo_line_to (cr, 6 * i, 3.5 * i);
++      cairo_move_to (cr, 3 * i, 3.5 * i - 3);
++      cairo_line_to (cr, 6 * i, 3.5 * i);
++      cairo_line_to (cr, 3 * i, 3.5 * i + 3);
++    }
++    break;
+   case BUTTON_KEYBOARD:
+     if (phosh_osk_manager_get_visible (osk))
+       cairo_scale (cr, 1, -1);
+@@ -213,6 +258,8 @@ on_released (GtkGesture *gesture, int n_press, double x, double y, PhoshNavBar *
+       send_back (self);
+     else if (i == BUTTON_HOME)
+       g_signal_emit (self, signals[LAUNCHER], 0);
++    else if (i == BUTTON_MOVE)
++      move_window ();
+     else
+       toggle_keyboard (self);
+   }
+@@ -240,20 +287,25 @@ on_pull_update (PhoshNavBar *self, double offset_x, double offset_y)
+ }
+ 
+ 
+-/* The middle of a display with a hinge is the hinge: the icon there stands
+- * just right of it. Its button reaches to both sides. */
++/* Only with two panels in use there's another one to move to. Side by side the
++ * four buttons leave the hinge between them free, too. */
+ static void
+ sync_seam (PhoshNavBar *self)
+ {
+   PhoshLayoutManager *layout = phosh_shell_get_layout_manager (phosh_shell_get_default ());
+   GdkRectangle seam;
+-  int shift = 0;
+ 
+-  if (phosh_layout_manager_get_seam (layout, &seam))
+-    shift = seam.x + seam.width + SEAM_GAP + ICON_SIZE / 2 + 1 - (int) self->monitor->logical.width / 2;
++  gtk_widget_set_visible (self->buttons[BUTTON_MOVE],
++                          phosh_layout_manager_get_seam (layout, &seam) ||
++                          phosh_layout_manager_get_stacked_seam (layout, &seam));
++  gtk_widget_queue_draw (self->icons[BUTTON_MOVE]);
++}
++
+ 
+-  /* centred in what the margin leaves */
+-  gtk_widget_set_margin_start (self->icons[BUTTON_HOME], MAX (0, 2 * shift));
++static void
++on_toplevels_changed (PhoshNavBar *self)
++{
++  gtk_widget_queue_draw (self->icons[BUTTON_MOVE]);
+ }
+ 
+ 
+@@ -269,8 +321,9 @@ phosh_nav_bar_constructed (GObject *object)
+ {
+   PhoshNavBar *self = PHOSH_NAV_BAR (object);
+   PhoshOskManager *osk = phosh_shell_get_osk_manager (phosh_shell_get_default ());
++  PhoshToplevelManager *toplevels = phosh_shell_get_toplevel_manager (phosh_shell_get_default ());
+   g_autoptr (GtkCssProvider) provider = gtk_css_provider_new ();
+-  const char *names[] = { "Back", "Home", "Keyboard" };
++  const char *names[] = { "Back", "Home", "Move to other screen", "Keyboard" };
+   GtkWidget *box;
+ 
+   G_OBJECT_CLASS (phosh_nav_bar_parent_class)->constructed (object);
+@@ -294,6 +347,7 @@ phosh_nav_bar_constructed (GObject *object)
+     gtk_container_add (GTK_CONTAINER (button), icon);
+     atk_object_set_name (gtk_widget_get_accessible (button), names[i]);
+ 
++    self->buttons[i] = button;
+     self->icons[i] = icon;
+     self->taps[i] = gtk_gesture_multi_press_new (button);
+     g_signal_connect (self->taps[i], "pressed", G_CALLBACK (on_pressed), NULL);
+@@ -314,6 +368,8 @@ phosh_nav_bar_constructed (GObject *object)
+ 
+   g_signal_connect_object (osk, "notify::visible", G_CALLBACK (on_osk_changed), self, G_CONNECT_SWAPPED);
+   g_signal_connect_object (osk, "notify::available", G_CALLBACK (on_osk_changed), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (toplevels, "toplevel-changed", G_CALLBACK (on_toplevels_changed), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (toplevels, "notify::num-toplevels", G_CALLBACK (on_toplevels_changed), self, G_CONNECT_SWAPPED);
+ }
+ 
+ 
+diff --git a/src/phosh-wayland.c b/src/phosh-wayland.c
+index 5ce6224..e3c5f7a 100644
+--- a/src/phosh-wayland.c
++++ b/src/phosh-wayland.c
+@@ -79,7 +79,7 @@ registry_handle_global (void               *data,
+     self->phosh_private = wl_registry_bind (registry,
+                                             name,
+                                             &phosh_private_interface,
+-                                            MIN (8, version));
++                                            MIN (9, version));
+     self->phosh_private_version = version;
+   } else if (!strcmp (interface, zphoc_layer_shell_effects_v1_interface.name)) {
+     self->zphoc_layer_shell_effects_v1 = wl_registry_bind (registry,
+-- 
+2.43.0
+

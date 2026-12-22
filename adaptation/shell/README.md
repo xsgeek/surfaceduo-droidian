@@ -179,6 +179,9 @@ installed only beside that version (see "Installing" below). On Droidian 102:
 - 0027 with the panels side by side the keyboard is on the one opposite to the
   window typed into, not always on the right; turned half round in one step,
   windows stay on their panels
+- 0028 the shell can ask for the window in use to be moved to the other panel;
+  with the panels stacked the keyboard stands on the lower window instead of
+  squeezing it into what is left above
 
 **phosh** (`phosh-patches-0.55/`, on droidian/phosh `group/next/phosh-0.55`,
 bee1861):
@@ -212,6 +215,8 @@ bee1861):
 - 0022 the bar along the bottom: back (`XF86Back` to the window in use), home
   (all windows put away, the app grid alone) and the keyboard; pulled up it
   shows the overview. It replaces the home bar and the handle
+- 0023 a fourth button on that bar, with two panels in use: moves the window in
+  use to the other one (needs phoc 0028)
 
 **The keyboard** (`osk-patches-stevia/`, on droidian's phosh-osk-stevia
 `group/next/phosh-0.55`, cfcbe7a): see below. 0004 follows the display when it

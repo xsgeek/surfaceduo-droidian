@@ -1,0 +1,290 @@
+From 164b6f5ba903e2c68e80cffe0ded901260f6a4c1 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:31:23 -0500
+Subject: [PATCH] view: a window can be sent to the other panel, and the
+ keyboard covers the lower one
+
+A request for the shell moves the window with the focus, and its dialogs, to
+the panel it isn't on, side by side or stacked.
+
+With the panels stacked the keyboard no longer squeezes the lower window into
+what is left above it: it stands on it, and the window keeps its size.
+
+A window only put in another place is told its size again if it still has to
+answer to a different one. Sent across with the keyboard up it stayed as short
+as the keyboard would have had it.
+---
+ protocols/phosh-private.xml | 10 ++++-
+ src/layer-shell.c           | 21 ++++++++++
+ src/output.h                |  2 +
+ src/phosh-private.c         | 16 ++++++-
+ src/view.c                  | 84 +++++++++++++++++++++++++++++++++++--
+ src/view.h                  |  1 +
+ 6 files changed, 129 insertions(+), 5 deletions(-)
+
+diff --git a/protocols/phosh-private.xml b/protocols/phosh-private.xml
+index 948d25f..9e9305a 100644
+--- a/protocols/phosh-private.xml
++++ b/protocols/phosh-private.xml
+@@ -23,7 +23,7 @@
+     ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+     THIS SOFTWARE.
+   </copyright>
+-  <interface name="phosh_private" version="8">
++  <interface name="phosh_private" version="9">
+     <description summary="Phone shell extensions">
+       Private protocol between phosh and the compositor.
+ 
+@@ -97,6 +97,14 @@
+       <arg name="state" type="uint" enum="shell_state" summary="Status"/>
+     </request>
+ 
++    <request name="move_to_other_panel" since="9">
++      <description summary="Move the active window to the other panel">
++        On an output made of two panels - a tiling seam between them - moves
++        the window that has the focus, and its dialogs, from the panel it's
++        on to the other one. Otherwise nothing happens.
++      </description>
++    </request>
++
+     <event name="panels_taken" since="8">
+       <description summary="Which panels of a display with a seam windows stand on">
+         On an output made of two panels - a tiling seam down its middle -
+diff --git a/src/layer-shell.c b/src/layer-shell.c
+index ced0590..86f1331 100644
+--- a/src/layer-shell.c
++++ b/src/layer-shell.c
+@@ -331,6 +331,26 @@ osk_wants_left (PhocOutput *output)
+ }
+ 
+ 
++/* How much of the output's bottom arrange_layer gives to the keyboard */
++static int
++get_osk_height (PhocOutput *output)
++{
++  const uint32_t edges = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
++    ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
++  PhocLayerSurface *osk = phoc_layer_shell_find_osk (output);
++  struct wlr_layer_surface_v1_state *state;
++
++  if (!osk || !osk->layer_surface->surface->mapped)
++    return 0;
++
++  state = &osk->layer_surface->current;
++  if (state->anchor != edges || state->exclusive_zone <= 0)
++    return 0;
++
++  return MAX (0, state->exclusive_zone + state->margin.bottom);
++}
++
++
+ static gboolean
+ update_osk_left (PhocOutput *output)
+ {
+@@ -475,6 +495,7 @@ phoc_layer_shell_arrange (PhocOutput *output)
+ 
+   usable_area_changed = memcmp (&output->usable_area, &usable_area, sizeof (output->usable_area));
+   usable_area_changed |= update_panel_bottom (output);
++  output->osk_height = get_osk_height (output);
+   /* Turned half round the area is the same, the panels have changed places */
+   usable_area_changed |= output->arranged_transform != output->wlr_output->transform;
+   output->arranged_transform = output->wlr_output->transform;
+diff --git a/src/output.h b/src/output.h
+index 16da4fe..a8ca039 100644
+--- a/src/output.h
++++ b/src/output.h
+@@ -69,6 +69,8 @@ struct _PhocOutput {
+   /* Whether the keyboard stands on the left panel, and how the output was turned
+    * when the windows were last arranged */
+   gboolean                  osk_left;
++  /* What a keyboard as wide as the output takes from the bottom of usable_area */
++  int                       osk_height;
+   enum wl_output_transform  arranged_transform;
+   /* Goes up whenever the output starts or stops being one panel only */
+   guint                     one_panel_serial;
+diff --git a/src/phosh-private.c b/src/phosh-private.c
+index 8c82d5e..62d265c 100644
+--- a/src/phosh-private.c
++++ b/src/phosh-private.c
+@@ -22,6 +22,7 @@
+ #include "server.h"
+ #include "desktop.h"
+ #include "render.h"
++#include "seat.h"
+ #include "utils.h"
+ 
+ 
+@@ -84,7 +85,7 @@ static PhocPhoshPrivateKeyboardEventData *phoc_phosh_private_keyboard_event_from
+ static PhocPhoshPrivateScreencopyFrame *phoc_phosh_private_screencopy_frame_from_resource(struct wl_resource *resource);
+ static PhocPhoshPrivateStartupTracker *phoc_phosh_private_startup_tracker_from_resource(struct wl_resource *resource);
+ 
+-#define PHOSH_PRIVATE_VERSION 8
++#define PHOSH_PRIVATE_VERSION 9
+ 
+ 
+ static void
+@@ -655,6 +656,18 @@ handle_set_shell_state (struct wl_client               *client,
+ }
+ 
+ 
++static void
++handle_move_to_other_panel (struct wl_client *client, struct wl_resource *phosh_private_resource)
++{
++  PhocInput *input = phoc_server_get_input (phoc_server_get_default ());
++  PhocSeat *seat = phoc_input_get_last_active_seat (input);
++  PhocView *view = seat ? phoc_seat_get_focus_view (seat) : NULL;
++
++  if (view)
++    phoc_view_move_to_other_panel (view);
++}
++
++
+ static void
+ phosh_handle_resource_destroy (struct wl_resource *resource)
+ {
+@@ -678,6 +691,7 @@ static const struct phosh_private_interface phosh_private_impl = {
+   handle_get_keyboard_event,   /* interface */
+   handle_get_startup_tracker,  /* interface */
+   handle_set_shell_state,      /* request */
++  handle_move_to_other_panel,  /* request */
+ };
+ 
+ 
+diff --git a/src/view.c b/src/view.c
+index b0f1c1e..9104a51 100644
+--- a/src/view.c
++++ b/src/view.c
+@@ -25,6 +25,7 @@
+ #include "timed-animation.h"
+ #include "view-child-private.h"
+ #include "view-private.h"
++#include "xdg-toplevel.h"
+ 
+ #define PHOC_ANIM_DURATION_WINDOW_FADE 150
+ #define PHOC_MOVE_TO_CORNER_MARGIN 12
+@@ -686,7 +687,9 @@ phoc_view_move_resize (PhocView *view, double x, double y, uint32_t width, uint3
+     return;
+   }
+ 
+-  if (!update_width && !update_height) {
++  /* A client may still have to answer to another size than it has, and is
++   * told anew then: put in its place only, it would take that size there */
++  if (!update_width && !update_height && !PHOC_IS_XDG_TOPLEVEL (view)) {
+     phoc_view_move (view, x, y);
+     return;
+   }
+@@ -863,7 +866,8 @@ get_panel_box (PhocView               *self,
+   oc = phoc_output_get_seam_config (output);
+   if (oc && oc->seam > 0 && output_box.height > output_box.width) {
+     /* Turned a quarter the panels are stacked: "left" is the upper one. What
+-     * reserves the bottom there spans the output and is in usable_area. */
++     * reserves the bottom there spans the output and is in usable_area. The
++     * keyboard is no reason to squeeze the lower window: it stands on it. */
+     int top, bottom;
+ 
+     seam = (int) (oc->seam * output_box.height + 0.5);
+@@ -874,7 +878,7 @@ get_panel_box (PhocView               *self,
+       box->height = MIN (top, usable_area.y + usable_area.height) - box->y;
+     } else {
+       box->y = bottom;
+-      box->height = usable_area.y + usable_area.height - bottom;
++      box->height = usable_area.y + usable_area.height + output->osk_height - bottom;
+     }
+     return TRUE;
+   }
+@@ -1638,6 +1642,80 @@ phoc_view_get_panel (PhocView *self, PhocOutput *output, PhocViewTileDirection *
+ }
+ 
+ 
++/* As if the device had been turned: it's on that half, until it has got there */
++static void
++view_set_panel (PhocView *self, PhocOutput *output, PhocViewTileDirection to)
++{
++  PhocViewPrivate *priv = phoc_view_get_instance_private (self);
++
++  priv->seam_known = TRUE;
++  priv->seam_half = seam_half_to_side (output, 0) == to ? 0 : 1;
++  priv->seam_transform = output->wlr_output->transform;
++  priv->seam_serial = output->one_panel_serial - 1;
++}
++
++
++static void
++view_change_panel (PhocView *self, PhocOutput *output, PhocViewTileDirection to, double dx, double dy)
++{
++  PhocViewPrivate *priv = phoc_view_get_instance_private (self);
++  PhocView *child;
++
++  if (phoc_view_is_maximized (self)) {
++    view_set_panel (self, output, to);
++    phoc_view_arrange (self, output, FALSE);
++  } else if (phoc_view_is_tiled (self)) {
++    phoc_view_tile (self, to, output);
++  } else {
++    phoc_view_move (self, self->box.x + dx / priv->scale, self->box.y + dy / priv->scale);
++  }
++
++  wl_list_for_each (child, &self->stack, parent_link)
++    view_change_panel (child, output, to, dx, dy);
++}
++
++
++/**
++ * phoc_view_move_to_other_panel:
++ * @self: The view
++ *
++ * On an output made of two panels, moves the view with its parents and dialogs
++ * to the panel it isn't on.
++ */
++void
++phoc_view_move_to_other_panel (PhocView *self)
++{
++  PhocOutput *output;
++  PhocViewTileDirection from, to;
++  struct wlr_box here, there;
++
++  g_assert (PHOC_IS_VIEW (self));
++  while (self->parent)
++    self = self->parent;
++
++  output = phoc_view_get_output (self);
++  if (!output || phoc_output_is_one_panel (output) || phoc_view_is_fullscreen (self))
++    return;
++
++  if (!view_seam_side (self, output, &from))
++    return;
++
++  to = from == PHOC_VIEW_TILE_LEFT ? PHOC_VIEW_TILE_RIGHT : PHOC_VIEW_TILE_LEFT;
++  if (!get_panel_box (self, from, output, &here) || !get_panel_box (self, to, output, &there))
++    return;
++
++  g_debug ("Moving view %p to the %s panel", self, to == PHOC_VIEW_TILE_LEFT ? "left (upper)" : "right (lower)");
++  phoc_output_damage_whole (output);
++  /* the keyboard makes room first: the window is given its size once */
++  if (phoc_view_is_maximized (self)) {
++    view_set_panel (self, output, to);
++    phoc_layer_shell_update_osk_panel (output);
++  }
++  view_change_panel (self, output, to, there.x - here.x, there.y - here.y);
++  phoc_layer_shell_update_osk_panel (output);
++}
++
++
+ /* For a view whose answer to a resize came in: it may have kept its size */
+ void
+ phoc_view_update_scale (PhocView *self)
+diff --git a/src/view.h b/src/view.h
+index 30f9f7f..ee87964 100644
+--- a/src/view.h
++++ b/src/view.h
+@@ -152,6 +152,7 @@ void                  phoc_view_damage_whole (PhocView *view);
+ gboolean              phoc_view_is_floating (PhocView *view);
+ gboolean              phoc_view_is_maximized (PhocView *view);
+ gboolean              phoc_view_is_tiled (PhocView *view);
++void                  phoc_view_move_to_other_panel (PhocView *self);
+ gboolean              phoc_view_get_panel (PhocView *self, PhocOutput *output, PhocViewTileDirection *panel);
+ gboolean              phoc_view_is_fullscreen (PhocView *self);
+ void                  phoc_view_update_decorated (PhocView *view, bool decorated);
+-- 
+2.43.0
+
