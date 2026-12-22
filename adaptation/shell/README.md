@@ -175,6 +175,10 @@ installed only beside that version (see "Installing" below). On Droidian 102:
   under it; windows can be minimized; the keyboard is above home
 - 0025 a window scaled to fit its panel no longer shrinks at every frame, and
   is measured anew when the panel's free area changes
+- 0026 the answer to a new size is waited for even when the window does not move
+- 0027 with the panels side by side the keyboard is on the one opposite to the
+  window typed into, not always on the right; turned half round in one step,
+  windows stay on their panels
 
 **phosh** (`phosh-patches-0.55/`, on droidian/phosh `group/next/phosh-0.55`,
 bee1861):

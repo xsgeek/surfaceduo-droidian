@@ -1,0 +1,43 @@
+From 47686270a0d2112bdaf3a7560a9d948cbd3e0036 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:14:47 -0500
+Subject: [PATCH 26/27] xdg-toplevel: a new size alone is waited for as well
+
+Only when a window moved too was the configure remembered. Scaled to fit its
+panel and then asked for its full size in the same place, as when the keyboard
+goes, the answer to the size before was taken for the new one, and the window
+stayed scaled down.
+---
+ src/xdg-toplevel.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/xdg-toplevel.c b/src/xdg-toplevel.c
+index b0508b8..66756ca 100644
+--- a/src/xdg-toplevel.c
++++ b/src/xdg-toplevel.c
+@@ -169,7 +169,8 @@ apply_size_constraints (struct wlr_xdg_toplevel *wlr_xdg_toplevel,
+ static void
+ resize (PhocView *view, uint32_t width, uint32_t height)
+ {
+-  struct wlr_xdg_toplevel *wlr_xdg_toplevel = PHOC_XDG_TOPLEVEL (view)->xdg_toplevel;
++  PhocXdgToplevel *self = PHOC_XDG_TOPLEVEL (view);
++  struct wlr_xdg_toplevel *wlr_xdg_toplevel = self->xdg_toplevel;
+ 
+   uint32_t constrained_width, constrained_height;
+   apply_size_constraints (wlr_xdg_toplevel, width, height, &constrained_width, &constrained_height);
+@@ -178,8 +179,11 @@ resize (PhocView *view, uint32_t width, uint32_t height)
+       wlr_xdg_toplevel->scheduled.height == constrained_height)
+     return;
+ 
++  /* An answer to wait for as much as when the window moves too: the one before
++   * was taken for it, and the window scaled to fit by a size it's giving up */
+   if (wlr_xdg_toplevel->base->initialized)
+-    wlr_xdg_toplevel_set_size (wlr_xdg_toplevel, constrained_width, constrained_height);
++    self->pending_move_resize_configure_serial =
++      wlr_xdg_toplevel_set_size (wlr_xdg_toplevel, constrained_width, constrained_height);
+ 
+   send_frame_done_if_not_visible (PHOC_XDG_TOPLEVEL (view));
+ }
+-- 
+2.43.0
+

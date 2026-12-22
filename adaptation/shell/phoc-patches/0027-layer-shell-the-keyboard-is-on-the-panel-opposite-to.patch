@@ -1,0 +1,294 @@
+From 65ce6bcee5b830fcc2e76a46c22ea07d143be632 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:14:47 -0500
+Subject: [PATCH 27/27] layer-shell: the keyboard is on the panel opposite to
+ what is typed into
+
+With the panels side by side the keyboard, one panel wide, was always on the
+right one, over the window typed into when that was there. It is on the other
+one now and follows the focus. It's on the right when nothing says otherwise.
+
+And windows are arranged anew whenever the output is turned: half round its
+area is the same as before, and they changed panels.
+---
+ src/desktop.c     | 30 +++++++++++++++++++
+ src/desktop.h     |  2 ++
+ src/layer-shell.c | 76 +++++++++++++++++++++++++++++++++++++++++++++++
+ src/layer-shell.h |  1 +
+ src/output.h      |  4 +++
+ src/seat.c        | 13 ++++++++
+ src/view.c        | 18 +++++++++++
+ src/view.h        |  1 +
+ 8 files changed, 145 insertions(+)
+
+diff --git a/src/desktop.c b/src/desktop.c
+index 74a8793..32a1d09 100644
+--- a/src/desktop.c
++++ b/src/desktop.c
+@@ -1450,6 +1450,36 @@ phoc_desktop_set_view_always_on_top (PhocDesktop *self, PhocView *view, gboolean
+     phoc_desktop_set_view_always_on_top (self, child, on_top);
+ }
+ 
++/**
++ * phoc_desktop_get_panels_taken:
++ * @self: The desktop
++ * @output: An output made of two panels
++ *
++ * Returns: Which panels windows stand on: 1 for the left one, 2 for the right
++ */
++guint32
++phoc_desktop_get_panels_taken (PhocDesktop *self, PhocOutput *output)
++{
++  PhocDesktopPrivate *priv = phoc_desktop_get_instance_private (self);
++  guint32 panels = 0;
++
++  for (GList *l = priv->views->head; l; l = l->next) {
++    PhocView *view = PHOC_VIEW (l->data);
++    PhocViewTileDirection panel;
++
++    if (!phoc_view_is_mapped (view) || phoc_view_is_minimized (view))
++      continue;
++
++    if (phoc_view_is_fullscreen (view))
++      return 3;
++
++    if (phoc_view_get_panel (view, output, &panel))
++      panels |= panel == PHOC_VIEW_TILE_LEFT ? 1 : 2;
++  }
++
++  return panels;
++}
++
+ /**
+  * phoc_desktop_update_panels_taken:
+  * @self: The desktop
+diff --git a/src/desktop.h b/src/desktop.h
+index 67f7540..5b9caf9 100644
+--- a/src/desktop.h
++++ b/src/desktop.h
+@@ -168,6 +168,8 @@ GSList *                phoc_desktop_get_layer_surface_stacks    (PhocDesktop *s
+ 
+ PhocGtkShell *          phoc_desktop_get_gtk_shell               (PhocDesktop *self);
+ PhocPhoshPrivate *      phoc_desktop_get_phosh_private           (PhocDesktop *self);
++guint32                 phoc_desktop_get_panels_taken            (PhocDesktop *self,
++                                                                  PhocOutput  *output);
+ void                    phoc_desktop_update_panels_taken         (PhocDesktop *self,
+                                                                   PhocOutput  *output);
+ 
+diff --git a/src/layer-shell.c b/src/layer-shell.c
+index 2ea6013..ced0590 100644
+--- a/src/layer-shell.c
++++ b/src/layer-shell.c
+@@ -210,6 +210,11 @@ arrange_layer (PhocOutput                     *output,
+     } else if ((state->anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT)) {
+       box.x -= state->margin.right;
+     }
++    /* A keyboard one panel wide asks for the right one, it doesn't know the windows */
++    if (output->osk_left && box.width < bounds.width &&
++        (state->anchor & both_horiz) == ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT &&
++        g_strcmp0 (wlr_layer_surface->namespace, "osk") == 0)
++      box.x = bounds.x + state->margin.right;
+     if ((state->anchor & both_vert) == both_vert) {
+       box.y += state->margin.top;
+       box.height -= state->margin.top + state->margin.bottom;
+@@ -290,6 +295,73 @@ phoc_layer_shell_find_osk (PhocOutput *output)
+ }
+ 
+ 
++/*
++ * On an output made of two panels side by side the keyboard stands on the one
++ * opposite to what is typed into: the window that has the focus or, when that
++ * is the shell's home beside a window, home. Otherwise it's on the right.
++ */
++static gboolean
++osk_wants_left (PhocOutput *output)
++{
++  PhocServer *server = phoc_server_get_default ();
++  PhocDesktop *desktop = phoc_server_get_desktop (server);
++  PhocSeat *seat = phoc_input_get_last_active_seat (phoc_server_get_input (server));
++  PhocOutputConfig *oc = phoc_output_get_seam_config (output);
++  PhocViewTileDirection panel;
++  PhocView *view;
++  int width, height;
++
++  wlr_output_effective_resolution (output->wlr_output, &width, &height);
++  if (!seat || !oc || oc->seam <= 0 || height > width)
++    return FALSE;
++
++  if (seat->focused_layer &&
++      g_strcmp0 (seat->focused_layer->namespace, "phosh home") != 0)
++    return FALSE;
++
++  view = seat->focused_layer ? NULL : phoc_seat_get_focus_view (seat);
++  if (view) {
++    if (!phoc_view_is_mapped (view) || phoc_view_is_fullscreen (view))
++      return FALSE;
++    return phoc_view_get_panel (view, output, &panel) && panel == PHOC_VIEW_TILE_RIGHT;
++  }
++
++  /* home is on the panel without a window */
++  return phoc_desktop_get_panels_taken (desktop, output) == 1;
++}
++
++
++static gboolean
++update_osk_left (PhocOutput *output)
++{
++  gboolean left = osk_wants_left (output);
++
++  if (left == output->osk_left)
++    return FALSE;
++
++  g_debug ("Keyboard goes on the %s panel", left ? "left" : "right");
++  output->osk_left = left;
++  phoc_output_damage_whole (output);
++  return TRUE;
++}
++
++/**
++ * phoc_layer_shell_update_osk_panel:
++ * @output: An output
++ *
++ * The focus has moved: a keyboard in use follows to the other panel. One that
++ * isn't is placed when it shows up.
++ */
++void
++phoc_layer_shell_update_osk_panel (PhocOutput *output)
++{
++  PhocLayerSurface *osk = phoc_layer_shell_find_osk (output);
++
++  if (osk && phoc_layer_surface_get_mapped (osk) && osk_wants_left (output) != output->osk_left)
++    phoc_layer_shell_arrange (output);
++}
++
++
+ static gboolean
+ view_arrange_iter (PhocDesktop *desktop, PhocView *view, gpointer unused)
+ {
+@@ -381,6 +453,7 @@ phoc_layer_shell_arrange (PhocOutput *output)
+    * the new surface might need it raised (or the new surface might be the OSK itself)
+    */
+   phoc_layer_shell_update_osk (output, FALSE);
++  update_osk_left (output);
+ 
+   wlr_output_effective_resolution (output->wlr_output, &usable_area.width, &usable_area.height);
+   /* First of all the bar at the bottom, whenever it was made and whatever the
+@@ -402,6 +475,9 @@ phoc_layer_shell_arrange (PhocOutput *output)
+ 
+   usable_area_changed = memcmp (&output->usable_area, &usable_area, sizeof (output->usable_area));
+   usable_area_changed |= update_panel_bottom (output);
++  /* Turned half round the area is the same, the panels have changed places */
++  usable_area_changed |= output->arranged_transform != output->wlr_output->transform;
++  output->arranged_transform = output->wlr_output->transform;
+   if (usable_area_changed) {
+     g_debug ("Usable area changed, rearranging views");
+     output->usable_area = usable_area;
+diff --git a/src/layer-shell.h b/src/layer-shell.h
+index 2536d96..580ca05 100644
+--- a/src/layer-shell.h
++++ b/src/layer-shell.h
+@@ -25,6 +25,7 @@ void                    phoc_layer_shell_update_focus            (void);
+ void                    phoc_layer_shell_update_osk              (PhocOutput *output,
+                                                                   gboolean    arrange);
+ PhocLayerSurface *      phoc_layer_shell_find_osk                (PhocOutput *output);
++void                    phoc_layer_shell_update_osk_panel        (PhocOutput *output);
+ 
+ void                    phoc_handle_layer_shell_surface          (struct wl_listener *listener,
+                                                                   void       *data);
+diff --git a/src/output.h b/src/output.h
+index 6aa31ac..16da4fe 100644
+--- a/src/output.h
++++ b/src/output.h
+@@ -66,6 +66,10 @@ struct _PhocOutput {
+    * only - the keyboard, one panel wide - reserves at that panel's bottom,
+    * left and right panel, in layout pixels */
+   int                       panel_bottom[2];
++  /* Whether the keyboard stands on the left panel, and how the output was turned
++   * when the windows were last arranged */
++  gboolean                  osk_left;
++  enum wl_output_transform  arranged_transform;
+   /* Goes up whenever the output starts or stops being one panel only */
+   guint                     one_panel_serial;
+   int                       lx, ly;
+diff --git a/src/seat.c b/src/seat.c
+index 3da0724..9da7c2a 100644
+--- a/src/seat.c
++++ b/src/seat.c
+@@ -1448,6 +1448,17 @@ seat_raise_view_stack (PhocSeat *seat, PhocView *view)
+     seat_raise_view_stack (seat, child);
+ }
+ 
++static void
++update_osk_panels (void)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocOutput *output;
++
++  wl_list_for_each (output, &desktop->outputs, link)
++    phoc_layer_shell_update_osk_panel (output);
++}
++
++
+ /**
+  * phoc_seat_set_focus_view:
+  * @seat: The seat
+@@ -1580,6 +1591,7 @@ phoc_seat_set_focus_view (PhocSeat *seat, PhocView *view)
+   g_debug ("Focused view %p", view);
+   phoc_cursor_update_focus (seat->cursor);
+   phoc_input_method_relay_set_focus (&seat->im_relay, view->wlr_surface);
++  update_osk_panels ();
+ }
+ 
+ /*
+@@ -1639,6 +1651,7 @@ phoc_seat_set_focus_layer (PhocSeat                    *seat,
+   phoc_cursor_update_focus (seat->cursor);
+   phoc_input_method_relay_set_focus (&seat->im_relay, layer->surface);
+   phoc_output_update_shell_reveal (PHOC_OUTPUT (layer->output->data));
++  update_osk_panels ();
+ }
+ 
+ /**
+diff --git a/src/view.c b/src/view.c
+index 67ee088..b0f1c1e 100644
+--- a/src/view.c
++++ b/src/view.c
+@@ -1620,6 +1620,24 @@ view_seam_side (PhocView *self, PhocOutput *output, PhocViewTileDirection *dir)
+ }
+ 
+ 
++/**
++ * phoc_view_get_panel:
++ * @self: The view
++ * @output: The output it is on
++ * @panel:(out): The left (upper) or the right (lower) panel
++ *
++ * Returns: %FALSE if the output isn't made of two panels
++ */
++gboolean
++phoc_view_get_panel (PhocView *self, PhocOutput *output, PhocViewTileDirection *panel)
++{
++  g_assert (PHOC_IS_VIEW (self));
++  g_assert (PHOC_IS_OUTPUT (output));
++
++  return view_seam_side (self, output, panel);
++}
++
++
+ /* For a view whose answer to a resize came in: it may have kept its size */
+ void
+ phoc_view_update_scale (PhocView *self)
+diff --git a/src/view.h b/src/view.h
+index e084d03..30f9f7f 100644
+--- a/src/view.h
++++ b/src/view.h
+@@ -152,6 +152,7 @@ void                  phoc_view_damage_whole (PhocView *view);
+ gboolean              phoc_view_is_floating (PhocView *view);
+ gboolean              phoc_view_is_maximized (PhocView *view);
+ gboolean              phoc_view_is_tiled (PhocView *view);
++gboolean              phoc_view_get_panel (PhocView *self, PhocOutput *output, PhocViewTileDirection *panel);
+ gboolean              phoc_view_is_fullscreen (PhocView *self);
+ void                  phoc_view_update_decorated (PhocView *view, bool decorated);
+ void                  phoc_view_arrange (PhocView *self, PhocOutput *output, gboolean center);
+-- 
+2.43.0
+
