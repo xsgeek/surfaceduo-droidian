@@ -1,9 +1,9 @@
-From 42b6d24108465bc13752d5084398a16031e62e87 Mon Sep 17 00:00:00 2001
+From b0a2aca969657f83dac5c59d38780e87f4a30b0e Mon Sep 17 00:00:00 2001
 From: xsgeek <xsgeek@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 09:33:03 -0500
 Subject: [PATCH] A bar along the bottom: back, home and the keyboard
 
-Always there, 25 high, over both panels. Back sends XF86Back to the window
+Always there, 30 high, over both panels. Back sends XF86Back to the window
 with the focus, home puts all windows away and shows the app grid, the third
 button shows and hides the keyboard. Pulled up the bar shows what runs. It
 takes the place of the home bar and of the handle beside a window.
@@ -731,7 +731,7 @@ index 0000000..545869a
 +}
 diff --git a/src/nav-bar.h b/src/nav-bar.h
 new file mode 100755
-index 0000000..ac5d9d1
+index 0000000..d901f79
 --- /dev/null
 +++ b/src/nav-bar.h
 @@ -0,0 +1,17 @@
@@ -745,7 +745,7 @@ index 0000000..ac5d9d1
 +
 +/* The compositor knows the bar by its name: it is placed before anything else */
 +#define PHOSH_NAV_BAR_NAMESPACE "phosh nav bar"
-+#define PHOSH_NAV_BAR_HEIGHT 25
++#define PHOSH_NAV_BAR_HEIGHT 30
 +
 +#define PHOSH_TYPE_NAV_BAR (phosh_nav_bar_get_type ())
 +
