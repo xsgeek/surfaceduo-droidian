@@ -1,0 +1,998 @@
+From 42b6d24108465bc13752d5084398a16031e62e87 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:33:03 -0500
+Subject: [PATCH] A bar along the bottom: back, home and the keyboard
+
+Always there, 25 high, over both panels. Back sends XF86Back to the window
+with the focus, home puts all windows away and shows the app grid, the third
+button shows and hides the keyboard. Pulled up the bar shows what runs. It
+takes the place of the home bar and of the handle beside a window.
+---
+ src/home.c      | 191 +++++++++---------------
+ src/home.h      |   6 +-
+ src/meson.build |   1 +
+ src/nav-bar.c   | 389 ++++++++++++++++++++++++++++++++++++++++++++++++
+ src/nav-bar.h   |  17 +++
+ src/overview.c  |   6 +
+ src/shell.c     |  51 ++++++-
+ src/toplevel.c  |  35 ++++-
+ src/toplevel.h  |   2 +
+ 9 files changed, 567 insertions(+), 131 deletions(-)
+ create mode 100755 src/nav-bar.c
+ create mode 100755 src/nav-bar.h
+
+diff --git a/src/home.c b/src/home.c
+index edc2a4a..e1095ef 100644
+--- a/src/home.c
++++ b/src/home.c
+@@ -19,6 +19,7 @@
+ #include "osk-manager.h"
+ #include "phosh-wayland.h"
+ #include "style-manager.h"
++#include "toplevel-manager.h"
+ #include "feedback-manager.h"
+ #include "util.h"
+ 
+@@ -103,9 +104,9 @@ struct _PhoshHome
+   gboolean         animating;
+   PhoshDragSurfaceState animation_target;
+   guint            animating_id;
+-  /* the window's panel: a handle to pull the overview up by */
+-  GtkWidget       *handle;
+-  GtkGesture      *handle_drag;
++  /* the grid alone, or with the cards of what runs though nothing is in sight */
++  gboolean         launcher;
++  gboolean         cards;
+   gboolean         overview_forced;
+ };
+ G_DEFINE_TYPE(PhoshHome, phosh_home, PHOSH_TYPE_DRAG_SURFACE);
+@@ -116,11 +117,11 @@ static void phosh_home_set_background_alpha (PhoshHome *self, double alpha);
+ static void
+ phosh_home_update_home_bar (PhoshHome *self)
+ {
+-  gboolean reveal, solid = TRUE;
++  gboolean solid = TRUE;
+   PhoshDragSurfaceState drag_state = phosh_drag_surface_get_drag_state (PHOSH_DRAG_SURFACE (self));
+ 
+-  reveal = !(self->state == PHOSH_HOME_STATE_UNFOLDED);
+-  gtk_revealer_set_reveal_child (GTK_REVEALER (self->rev_powerbar), reveal);
++  /* PhoshNavBar has the buttons */
++  gtk_revealer_set_reveal_child (GTK_REVEALER (self->rev_powerbar), FALSE);
+ 
+   if (self->use_background)
+     solid = !!(self->state == PHOSH_HOME_STATE_FOLDED && drag_state != PHOSH_DRAG_SURFACE_STATE_DRAGGED);
+@@ -304,117 +305,6 @@ phosh_home_one_free_panel (PhoshHome *self, int *left, int *right)
+ }
+ 
+ 
+-#define PHOSH_HOME_HANDLE_HEIGHT     15
+-#define PHOSH_HOME_HANDLE_PULL       30
+-
+-static const char handle_css[] =
+-  "window.phosh-home-handle { background-color: transparent; }\n"
+-  "window.phosh-home-handle .phosh-home-handle-pill {"
+-  "  background-color: rgba(255, 255, 255, 0.6); border-radius: 3px;"
+-  "  min-width: 120px; min-height: 5px; margin: 5px 0; }\n";
+-
+-
+-/*
+- * Beside the desktop the window's panel had nothing to pull the overview up
+- * by - the overview is how a window is switched to or closed, and home, its
+- * surface, stands on the other panel. A handle along the bottom of the
+- * window's panel, where the home bar is, brings it up across the display
+- * with its cards as ever; choosing a card, or leaving, puts the desktop
+- * back beside the window.
+- */
+-static void
+-on_handle_drag_update (PhoshHome *self, double offset_x, double offset_y, GtkGestureDrag *drag)
+-{
+-  if (offset_y > -PHOSH_HOME_HANDLE_PULL || self->overview_forced)
+-    return;
+-
+-  gtk_gesture_set_state (GTK_GESTURE (drag), GTK_EVENT_SEQUENCE_CLAIMED);
+-  g_debug ("Overview pulled up from beside the desktop");
+-  self->overview_forced = TRUE;
+-  phosh_home_sync_panels (self);
+-}
+-
+-
+-static void
+-phosh_home_create_handle (PhoshHome *self)
+-{
+-  PhoshShell *shell = phosh_shell_get_default ();
+-  PhoshMonitor *monitor = phosh_shell_get_primary_monitor (shell);
+-  g_autoptr (GtkCssProvider) provider = gtk_css_provider_new ();
+-  GtkWidget *evbox, *pill;
+-
+-  if (!monitor)
+-    return;
+-
+-  self->handle = g_object_new (PHOSH_TYPE_LAYER_SURFACE,
+-                               "layer-shell", phosh_wayland_get_zwlr_layer_shell_v1 (phosh_wayland_get_default ()),
+-                               "wl-output", monitor->wl_output,
+-                               "anchor", ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+-                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+-                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+-                               "layer", ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+-                               "kbd-interactivity", FALSE,
+-                               "exclusive-zone", 0,
+-                               "height", PHOSH_HOME_HANDLE_HEIGHT,
+-                               "namespace", "phosh home handle",
+-                               NULL);
+-  gtk_css_provider_load_from_data (provider, handle_css, -1, NULL);
+-  gtk_style_context_add_provider_for_screen (gdk_screen_get_default (),
+-                                             GTK_STYLE_PROVIDER (provider),
+-                                             GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+-  gtk_style_context_add_class (gtk_widget_get_style_context (self->handle), "phosh-home-handle");
+-
+-  evbox = gtk_event_box_new ();
+-  gtk_widget_set_visible (evbox, TRUE);
+-  pill = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+-  gtk_widget_set_halign (pill, GTK_ALIGN_CENTER);
+-  gtk_widget_set_valign (pill, GTK_ALIGN_END);
+-  gtk_style_context_add_class (gtk_widget_get_style_context (pill), "phosh-home-handle-pill");
+-  gtk_widget_set_visible (pill, TRUE);
+-  gtk_container_add (GTK_CONTAINER (evbox), pill);
+-  gtk_container_add (GTK_CONTAINER (self->handle), evbox);
+-
+-  self->handle_drag = gtk_gesture_drag_new (evbox);
+-  gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (self->handle_drag), FALSE);
+-  g_signal_connect_object (self->handle_drag, "drag-update",
+-                           G_CALLBACK (on_handle_drag_update), self, G_CONNECT_SWAPPED);
+-}
+-
+-
+-static void
+-phosh_home_update_handle (PhoshHome *self)
+-{
+-  PhoshShell *shell = phosh_shell_get_default ();
+-  PhoshMonitor *monitor = phosh_shell_get_primary_monitor (shell);
+-  guint taken = self->panels_taken ?: self->expected_panel;
+-  GdkRectangle seam;
+-  gboolean want;
+-
+-  want = self->on_one_panel && !self->overview_forced && monitor &&
+-    self->state == PHOSH_HOME_STATE_UNFOLDED && gtk_widget_get_visible (GTK_WIDGET (self)) &&
+-    phosh_layout_manager_get_seam (phosh_shell_get_layout_manager (shell), &seam);
+-
+-  if (!want) {
+-    if (self->handle)
+-      gtk_widget_set_visible (self->handle, FALSE);
+-    return;
+-  }
+-
+-  if (!self->handle)
+-    phosh_home_create_handle (self);
+-  if (!self->handle)
+-    return;
+-
+-  if (taken == 1)               /* the window is on the left panel */
+-    phosh_layer_surface_set_margins (PHOSH_LAYER_SURFACE (self->handle), 0,
+-                                     monitor->logical.width - seam.x, 0, 0);
+-  else
+-    phosh_layer_surface_set_margins (PHOSH_LAYER_SURFACE (self->handle), 0,
+-                                     0, 0, seam.x + seam.width);
+-  gtk_widget_set_visible (self->handle, TRUE);
+-}
+-
+-
+ static void
+ phosh_home_sync_panels (PhoshHome *self)
+ {
+@@ -438,13 +328,14 @@ phosh_home_sync_panels (PhoshHome *self)
+    * yet - the card of an app starting pushed the grid down for as long as
+    * it took. */
+   phosh_overview_set_hide_activities (PHOSH_OVERVIEW (self->overview),
+-                                      one || (self->panels_taken == 0 && phosh_home_follows_panels (self)));
++                                      one || self->launcher ||
++                                      (self->panels_taken == 0 && !self->cards &&
++                                       phosh_home_follows_panels (self)));
+ 
+   phosh_layer_surface_get_margins (PHOSH_LAYER_SURFACE (self), &top, &right, &bottom, &left);
+   changed = left != want_left || right != want_right || one != self->on_one_panel;
+   if (changed && self->state == PHOSH_HOME_STATE_UNFOLDED && !self->reflow_ready) {
+     phosh_home_fade_out (self);
+-    phosh_home_update_handle (self);
+     return;
+   }
+ 
+@@ -471,7 +362,6 @@ phosh_home_sync_panels (PhoshHome *self)
+ 
+   if (!one) {
+     self->desktop_wanted = FALSE;
+-    phosh_home_update_handle (self);
+     return;
+   }
+ 
+@@ -482,7 +372,6 @@ phosh_home_sync_panels (PhoshHome *self)
+     self->desktop_wanted = FALSE;
+     phosh_home_set_state (self, PHOSH_HOME_STATE_UNFOLDED);
+   }
+-  phosh_home_update_handle (self);
+ }
+ 
+ 
+@@ -504,8 +393,12 @@ on_panels_taken (void *data, struct phosh_private *phosh_private, uint32_t panel
+   was = self->panels_taken;
+   was_one = was == 1 || was == 2;
+   g_debug ("Panels taken: %u", panels);
+-  if (panels != self->panels_taken)
++  if (panels != self->panels_taken) {
+     self->overview_forced = FALSE;
++    self->cards = FALSE;
++    if (panels)
++      self->launcher = FALSE;
++  }
+   self->panels_taken = panels;
+   if (panels) {
+     self->expected_panel = 0;
+@@ -819,6 +712,53 @@ fold_cb (PhoshHome *self, PhoshOverview *overview)
+ }
+ 
+ 
++/**
++ * phosh_home_show_launcher:
++ * @self: The home surface
++ *
++ * Puts all windows away and shows the app grid alone.
++ */
++void
++phosh_home_show_launcher (PhoshHome *self)
++{
++  PhoshToplevelManager *manager = phosh_shell_get_toplevel_manager (phosh_shell_get_default ());
++
++  g_return_if_fail (PHOSH_IS_HOME (self));
++
++  g_debug ("Launcher");
++  self->launcher = TRUE;
++  self->cards = FALSE;
++  self->overview_forced = FALSE;
++  for (guint i = 0; i < phosh_toplevel_manager_get_num_toplevels (manager); i++)
++    phosh_toplevel_minimize (phosh_toplevel_manager_get_toplevel (manager, i));
++
++  phosh_overview_reset (PHOSH_OVERVIEW (self->overview));
++  phosh_home_sync_panels (self);
++  phosh_home_set_state (self, PHOSH_HOME_STATE_UNFOLDED);
++}
++
++
++/**
++ * phosh_home_show_overview:
++ * @self: The home surface
++ *
++ * Shows what runs, over the whole display.
++ */
++void
++phosh_home_show_overview (PhoshHome *self)
++{
++  g_return_if_fail (PHOSH_IS_HOME (self));
++
++  g_debug ("Overview");
++  self->launcher = FALSE;
++  self->cards = TRUE;
++  if (self->on_one_panel)
++    self->overview_forced = TRUE;
++  phosh_home_sync_panels (self);
++  phosh_home_set_state (self, PHOSH_HOME_STATE_UNFOLDED);
++}
++
++
+ static void
+ delayed_handle_resize (gpointer data)
+ {
+@@ -1010,6 +950,11 @@ on_drag_state_changed (PhoshHome *self)
+   case PHOSH_DRAG_SURFACE_STATE_FOLDED:
+     state = PHOSH_HOME_STATE_FOLDED;
+     self->overview_forced = FALSE;
++    /* folding, not about to unfold */
++    if (self->state != PHOSH_HOME_STATE_FOLDED) {
++      self->launcher = FALSE;
++      self->cards = FALSE;
++    }
+     phosh_home_set_background_alpha (self, 0.0);
+     phosh_overview_reset (PHOSH_OVERVIEW (self->overview));
+     break;
+@@ -1187,8 +1132,6 @@ phosh_home_dispose (GObject *object)
+   g_clear_handle_id (&self->fade_in_id, g_source_remove);
+   g_clear_handle_id (&self->expected_id, g_source_remove);
+   g_clear_handle_id (&self->animating_id, g_source_remove);
+-  g_clear_object (&self->handle_drag);
+-  g_clear_pointer (&self->handle, phosh_cp_widget_destroy);
+   phosh_home_stop_animation (self, &self->fade_in);
+   phosh_home_stop_animation (self, &self->fade_out);
+ 
+diff --git a/src/home.h b/src/home.h
+index f42e6db..0198b25 100644
+--- a/src/home.h
++++ b/src/home.h
+@@ -13,7 +13,9 @@
+ 
+ #define PHOSH_TYPE_HOME (phosh_home_get_type())
+ 
+-#define PHOSH_HOME_BAR_HEIGHT 15
++/* What is left of home when folded: its zone must stay positive for the
++ * compositor to draw it above its background. The bar to touch is PhoshNavBar. */
++#define PHOSH_HOME_BAR_HEIGHT 1
+ 
+ /**
+  * PhoshHomeState:
+@@ -38,3 +40,5 @@ PhoshHomeState phosh_home_get_state (PhoshHome *self);
+ void           phosh_home_set_state (PhoshHome *self, PhoshHomeState state);
+ PhoshOverview *phosh_home_get_overview (PhoshHome *self);
+ gboolean       phosh_home_follows_panels (PhoshHome *self);
++void           phosh_home_show_launcher (PhoshHome *self);
++void           phosh_home_show_overview (PhoshHome *self);
+diff --git a/src/meson.build b/src/meson.build
+index de5e148..90778bc 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -402,6 +402,7 @@ phosh_sources = files(
+   'fake-clock.c',
+   'feedbackinfo.c',
+   'home.c',
++  'nav-bar.c',
+   'idle-manager.c',
+   'keyboard-events.c',
+   'layout-manager.c',
+diff --git a/src/nav-bar.c b/src/nav-bar.c
+new file mode 100755
+index 0000000..545869a
+--- /dev/null
++++ b/src/nav-bar.c
+@@ -0,0 +1,389 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#define G_LOG_DOMAIN "phosh-nav-bar"
++#ifndef _GNU_SOURCE
++# define _GNU_SOURCE
++#endif
++
++#include "phosh-config.h"
++
++#include "nav-bar.h"
++#include "layout-manager.h"
++#include "osk-manager.h"
++#include "phosh-wayland.h"
++#include "shell-priv.h"
++#include "util.h"
++
++#include <linux/input-event-codes.h>
++#include <math.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++/**
++ * PhoshNavBar:
++ *
++ * A bar along the bottom of the display that is always there: back, home and
++ * the keyboard. Nothing else gets the strip it stands on - the compositor
++ * places it first and everybody else above it. Pulled up it asks for the
++ * overview.
++ */
++
++#define ICON_SIZE    15
++#define PULL         20
++#define SEAM_GAP     8          /* between the hinge and the icon beside it */
++
++typedef enum {
++  BUTTON_BACK,
++  BUTTON_HOME,
++  BUTTON_KEYBOARD,
++  N_BUTTONS,
++} NavButton;
++
++enum {
++  LAUNCHER,
++  OVERVIEW,
++  N_SIGNALS,
++};
++static guint signals[N_SIGNALS];
++
++struct _PhoshNavBar {
++  PhoshLayerSurface            parent;
++
++  GtkWidget                   *icons[N_BUTTONS];
++  GtkGesture                  *taps[N_BUTTONS];
++  GtkGesture                  *pull;
++  gboolean                     pulled;
++  PhoshMonitor                *monitor;
++  struct zwp_virtual_keyboard_v1 *keyboard;
++};
++G_DEFINE_TYPE (PhoshNavBar, phosh_nav_bar, PHOSH_TYPE_LAYER_SURFACE)
++
++static const char css[] =
++  "window.phosh-nav-bar { background-color: #000; }\n"
++  "window.phosh-nav-bar .pressed { background-color: rgba(255, 255, 255, 0.25); }\n";
++
++/* One key is all it types */
++static const char keymap[] =
++  "xkb_keymap {\n"
++  "xkb_keycodes \"back\" { minimum = 8; maximum = 255; <BACK> = 166; };\n"
++  "xkb_types \"back\" { include \"complete\" };\n"
++  "xkb_compatibility \"back\" { include \"complete\" };\n"
++  "xkb_symbols \"back\" { key <BACK> { [ XF86Back ] }; };\n"
++  "};\n";
++
++
++static gboolean
++ensure_keyboard (PhoshNavBar *self)
++{
++  PhoshWayland *wl = phosh_wayland_get_default ();
++  struct zwp_virtual_keyboard_manager_v1 *manager;
++  int fd;
++
++  if (self->keyboard)
++    return TRUE;
++
++  manager = phosh_wayland_get_zwp_virtual_keyboard_manager_v1 (wl);
++  if (!manager)
++    return FALSE;
++
++  fd = memfd_create ("phosh-nav-bar-keymap", MFD_CLOEXEC);
++  if (fd < 0 || write (fd, keymap, sizeof (keymap)) != sizeof (keymap)) {
++    g_warning ("No keymap for the back button: %s", g_strerror (errno));
++    if (fd >= 0)
++      close (fd);
++    return FALSE;
++  }
++
++  self->keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard (
++    manager, phosh_wayland_get_wl_seat (wl));
++  zwp_virtual_keyboard_v1_keymap (self->keyboard, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, sizeof (keymap));
++  close (fd);
++
++  return TRUE;
++}
++
++
++/* To the window with the focus, that the bar never takes: the key a keyboard's
++ * or a mouse's back button gives (XF86Back). */
++static void
++send_back (PhoshNavBar *self)
++{
++  guint32 now = g_get_monotonic_time () / 1000;
++
++  if (!ensure_keyboard (self))
++    return;
++
++  zwp_virtual_keyboard_v1_key (self->keyboard, now, KEY_BACK, WL_KEYBOARD_KEY_STATE_PRESSED);
++  zwp_virtual_keyboard_v1_key (self->keyboard, now + 1, KEY_BACK, WL_KEYBOARD_KEY_STATE_RELEASED);
++}
++
++
++static void
++toggle_keyboard (PhoshNavBar *self)
++{
++  PhoshOskManager *osk = phosh_shell_get_osk_manager (phosh_shell_get_default ());
++
++  if (phosh_osk_manager_get_available (osk))
++    phosh_osk_manager_set_visible (osk, !phosh_osk_manager_get_visible (osk));
++}
++
++
++static gboolean
++on_draw_icon (GtkWidget *widget, cairo_t *cr, gpointer data)
++{
++  NavButton button = GPOINTER_TO_UINT (data);
++  PhoshOskManager *osk = phosh_shell_get_osk_manager (phosh_shell_get_default ());
++  double w = gtk_widget_get_allocated_width (widget), h = gtk_widget_get_allocated_height (widget);
++  double alpha = 1.0;
++
++  if (button == BUTTON_KEYBOARD && !phosh_osk_manager_get_available (osk))
++    alpha = 0.4;
++
++  cairo_set_source_rgba (cr, 1, 1, 1, alpha);
++  cairo_set_line_width (cr, 2);
++  cairo_set_line_cap (cr, CAIRO_LINE_CAP_ROUND);
++  cairo_set_line_join (cr, CAIRO_LINE_JOIN_ROUND);
++  cairo_translate (cr, w / 2, h / 2);
++
++  switch (button) {
++  case BUTTON_BACK:
++    cairo_move_to (cr, 6, 0);
++    cairo_line_to (cr, -6, 0);
++    cairo_move_to (cr, -1, -5);
++    cairo_line_to (cr, -6, 0);
++    cairo_line_to (cr, -1, 5);
++    break;
++  case BUTTON_HOME:
++    cairo_rectangle (cr, -5, -5, 10, 10);
++    break;
++  case BUTTON_KEYBOARD:
++    if (phosh_osk_manager_get_visible (osk))
++      cairo_scale (cr, 1, -1);
++    cairo_move_to (cr, -6, 3);
++    cairo_line_to (cr, 0, -3);
++    cairo_line_to (cr, 6, 3);
++    break;
++  case N_BUTTONS:
++  default:
++    g_return_val_if_reached (FALSE);
++  }
++  cairo_stroke (cr);
++
++  return TRUE;
++}
++
++
++static void
++set_pressed (GtkGesture *gesture, gboolean pressed)
++{
++  GtkWidget *widget = gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
++
++  phosh_util_toggle_style_class (widget, "pressed", pressed);
++}
++
++
++static void
++on_pressed (GtkGesture *gesture)
++{
++  set_pressed (gesture, TRUE);
++}
++
++
++static void
++on_ended (GtkGesture *gesture)
++{
++  set_pressed (gesture, FALSE);
++}
++
++
++static void
++on_released (GtkGesture *gesture, int n_press, double x, double y, PhoshNavBar *self)
++{
++  if (self->pulled)
++    return;
++
++  for (int i = 0; i < N_BUTTONS; i++) {
++    if (gesture != self->taps[i])
++      continue;
++
++    phosh_trigger_feedback ("button-pressed");
++    if (i == BUTTON_BACK)
++      send_back (self);
++    else if (i == BUTTON_HOME)
++      g_signal_emit (self, signals[LAUNCHER], 0);
++    else
++      toggle_keyboard (self);
++  }
++}
++
++
++static void
++on_pull_begin (PhoshNavBar *self)
++{
++  self->pulled = FALSE;
++}
++
++
++static void
++on_pull_update (PhoshNavBar *self, double offset_x, double offset_y)
++{
++  if (self->pulled || offset_y > -PULL || fabs (offset_x) > -offset_y)
++    return;
++
++  self->pulled = TRUE;
++  for (int i = 0; i < N_BUTTONS; i++)
++    set_pressed (self->taps[i], FALSE);
++  gtk_gesture_set_state (self->pull, GTK_EVENT_SEQUENCE_CLAIMED);
++  g_signal_emit (self, signals[OVERVIEW], 0);
++}
++
++
++/* The middle of a display with a hinge is the hinge: the icon there stands
++ * just right of it. Its button reaches to both sides. */
++static void
++sync_seam (PhoshNavBar *self)
++{
++  PhoshLayoutManager *layout = phosh_shell_get_layout_manager (phosh_shell_get_default ());
++  GdkRectangle seam;
++  int shift = 0;
++
++  if (phosh_layout_manager_get_seam (layout, &seam))
++    shift = seam.x + seam.width + SEAM_GAP + ICON_SIZE / 2 + 1 - (int) self->monitor->logical.width / 2;
++
++  /* centred in what the margin leaves */
++  gtk_widget_set_margin_start (self->icons[BUTTON_HOME], MAX (0, 2 * shift));
++}
++
++
++static void
++on_osk_changed (PhoshNavBar *self)
++{
++  gtk_widget_queue_draw (self->icons[BUTTON_KEYBOARD]);
++}
++
++
++static void
++phosh_nav_bar_constructed (GObject *object)
++{
++  PhoshNavBar *self = PHOSH_NAV_BAR (object);
++  PhoshOskManager *osk = phosh_shell_get_osk_manager (phosh_shell_get_default ());
++  g_autoptr (GtkCssProvider) provider = gtk_css_provider_new ();
++  const char *names[] = { "Back", "Home", "Keyboard" };
++  GtkWidget *box;
++
++  G_OBJECT_CLASS (phosh_nav_bar_parent_class)->constructed (object);
++
++  gtk_css_provider_load_from_data (provider, css, -1, NULL);
++  gtk_style_context_add_provider_for_screen (gdk_screen_get_default (),
++                                             GTK_STYLE_PROVIDER (provider),
++                                             GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++  gtk_style_context_add_class (gtk_widget_get_style_context (GTK_WIDGET (self)), "phosh-nav-bar");
++
++  box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
++  gtk_box_set_homogeneous (GTK_BOX (box), TRUE);
++  for (guint i = 0; i < N_BUTTONS; i++) {
++    GtkWidget *button = gtk_event_box_new ();
++    GtkWidget *icon = gtk_drawing_area_new ();
++
++    gtk_widget_set_size_request (icon, ICON_SIZE, ICON_SIZE);
++    gtk_widget_set_halign (icon, GTK_ALIGN_CENTER);
++    gtk_widget_set_valign (icon, GTK_ALIGN_CENTER);
++    g_signal_connect (icon, "draw", G_CALLBACK (on_draw_icon), GUINT_TO_POINTER (i));
++    gtk_container_add (GTK_CONTAINER (button), icon);
++    atk_object_set_name (gtk_widget_get_accessible (button), names[i]);
++
++    self->icons[i] = icon;
++    self->taps[i] = gtk_gesture_multi_press_new (button);
++    g_signal_connect (self->taps[i], "pressed", G_CALLBACK (on_pressed), NULL);
++    g_signal_connect (self->taps[i], "end", G_CALLBACK (on_ended), NULL);
++    g_signal_connect (self->taps[i], "cancel", G_CALLBACK (on_ended), NULL);
++    g_signal_connect (self->taps[i], "released", G_CALLBACK (on_released), self);
++    gtk_box_pack_start (GTK_BOX (box), button, TRUE, TRUE, 0);
++  }
++
++  /* before the buttons, that lose a finger that moves up */
++  self->pull = gtk_gesture_drag_new (box);
++  gtk_event_controller_set_propagation_phase (GTK_EVENT_CONTROLLER (self->pull), GTK_PHASE_CAPTURE);
++  g_signal_connect_swapped (self->pull, "drag-begin", G_CALLBACK (on_pull_begin), self);
++  g_signal_connect_swapped (self->pull, "drag-update", G_CALLBACK (on_pull_update), self);
++
++  gtk_widget_show_all (box);
++  gtk_container_add (GTK_CONTAINER (self), box);
++
++  g_signal_connect_object (osk, "notify::visible", G_CALLBACK (on_osk_changed), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (osk, "notify::available", G_CALLBACK (on_osk_changed), self, G_CONNECT_SWAPPED);
++}
++
++
++static void
++phosh_nav_bar_dispose (GObject *object)
++{
++  PhoshNavBar *self = PHOSH_NAV_BAR (object);
++
++  for (int i = 0; i < N_BUTTONS; i++)
++    g_clear_object (&self->taps[i]);
++  g_clear_object (&self->pull);
++  g_clear_pointer (&self->keyboard, zwp_virtual_keyboard_v1_destroy);
++  g_clear_object (&self->monitor);
++
++  G_OBJECT_CLASS (phosh_nav_bar_parent_class)->dispose (object);
++}
++
++
++static void
++phosh_nav_bar_class_init (PhoshNavBarClass *klass)
++{
++  GObjectClass *object_class = G_OBJECT_CLASS (klass);
++
++  object_class->constructed = phosh_nav_bar_constructed;
++  object_class->dispose = phosh_nav_bar_dispose;
++
++  /**
++   * PhoshNavBar::launcher:
++   *
++   * The home button was tapped
++   */
++  signals[LAUNCHER] = g_signal_new ("launcher", G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST,
++                                    0, NULL, NULL, NULL, G_TYPE_NONE, 0);
++  /**
++   * PhoshNavBar::overview:
++   *
++   * The bar was pulled up
++   */
++  signals[OVERVIEW] = g_signal_new ("overview", G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST,
++                                    0, NULL, NULL, NULL, G_TYPE_NONE, 0);
++}
++
++
++static void
++phosh_nav_bar_init (PhoshNavBar *self)
++{
++}
++
++
++GtkWidget *
++phosh_nav_bar_new (struct zwlr_layer_shell_v1 *layer_shell, PhoshMonitor *monitor)
++{
++  PhoshNavBar *self = g_object_new (PHOSH_TYPE_NAV_BAR,
++                                    "layer-shell", layer_shell,
++                                    "wl-output", monitor->wl_output,
++                                    "anchor", ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
++                                              ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
++                                              ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
++                                    "layer", ZWLR_LAYER_SHELL_V1_LAYER_TOP,
++                                    "kbd-interactivity", FALSE,
++                                    "height", PHOSH_NAV_BAR_HEIGHT,
++                                    "exclusive-zone", PHOSH_NAV_BAR_HEIGHT,
++                                    "namespace", PHOSH_NAV_BAR_NAMESPACE,
++                                    NULL);
++
++  self->monitor = g_object_ref (monitor);
++  /* after the layout manager, which hears of it first */
++  g_signal_connect_object (monitor, "configured", G_CALLBACK (sync_seam), self,
++                           G_CONNECT_SWAPPED | G_CONNECT_AFTER);
++  sync_seam (self);
++
++  return GTK_WIDGET (self);
++}
+diff --git a/src/nav-bar.h b/src/nav-bar.h
+new file mode 100755
+index 0000000..ac5d9d1
+--- /dev/null
++++ b/src/nav-bar.h
+@@ -0,0 +1,17 @@
++/*
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++#pragma once
++
++#include "layersurface.h"
++#include "monitor/monitor.h"
++
++/* The compositor knows the bar by its name: it is placed before anything else */
++#define PHOSH_NAV_BAR_NAMESPACE "phosh nav bar"
++#define PHOSH_NAV_BAR_HEIGHT 25
++
++#define PHOSH_TYPE_NAV_BAR (phosh_nav_bar_get_type ())
++
++G_DECLARE_FINAL_TYPE (PhoshNavBar, phosh_nav_bar, PHOSH, NAV_BAR, PhoshLayerSurface)
++
++GtkWidget *phosh_nav_bar_new (struct zwlr_layer_shell_v1 *layer_shell, PhoshMonitor *monitor);
+diff --git a/src/overview.c b/src/overview.c
+index ae2af29..57a505e 100644
+--- a/src/overview.c
++++ b/src/overview.c
+@@ -724,6 +724,7 @@ on_app_launched (PhoshOverview *self, GAppInfo *info, GtkWidget *widget)
+ static void
+ on_page_changed (PhoshOverview *self, guint index, HdyCarousel *carousel)
+ {
++  PhoshOverviewPrivate *priv = phosh_overview_get_instance_private (self);
+   PhoshActivity *activity;
+   PhoshToplevel *toplevel;
+   g_autoptr (GList) list = NULL;
+@@ -750,6 +751,11 @@ on_page_changed (PhoshOverview *self, guint index, HdyCarousel *carousel)
+   if (!toplevel)
+     return;
+ 
++  /* What was put away comes back when its card is tapped, not in passing, and
++   * cards out of sight are not leafed through by anybody */
++  if (priv->hide_activities || phosh_toplevel_is_minimized (toplevel))
++    return;
++
+   phosh_toplevel_activate (toplevel, phosh_wayland_get_wl_seat (phosh_wayland_get_default ()));
+ 
+   if (!gtk_widget_has_focus (GTK_WIDGET (activity)))
+diff --git a/src/shell.c b/src/shell.c
+index 8c19c22..ab6e014 100644
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -50,6 +50,7 @@
+ #include "gtk-mount-manager.h"
+ #include "hks-info.h"
+ #include "home.h"
++#include "nav-bar.h"
+ #include "idle-manager.h"
+ #include "keyboard-events.h"
+ #include "launcher-entry-manager.h"
+@@ -156,6 +157,7 @@ typedef struct {
+   int                         last_launch_x;
+   gint64                      last_launch_time;
+   PhoshDragSurface           *home;
++  GtkWidget                  *nav_bar;
+   gboolean                    overview_visible;
+   GPtrArray                  *faders; /* for final fade out */
+   GStrv log_domains;
+@@ -585,6 +587,18 @@ phosh_shell_sync_stacked_css (PhoshShell *self)
+ }
+ 
+ 
++/* No window to see: none open, or all put away */
++static gboolean
++nothing_in_sight (PhoshToplevelManager *manager)
++{
++  for (guint i = 0; i < phosh_toplevel_manager_get_num_toplevels (manager); i++) {
++    if (!phosh_toplevel_is_minimized (phosh_toplevel_manager_get_toplevel (manager, i)))
++      return FALSE;
++  }
++  return TRUE;
++}
++
++
+ /* Its surface can be unfolded from its first configure on, not before */
+ static void
+ on_new_home_configured (PhoshHome *home)
+@@ -623,7 +637,7 @@ phosh_shell_sync_top_panels (PhoshShell *self, PhoshMonitor *monitor)
+   panels_create (self);
+   /* Open over the whole display it stays so; beside a window it is the
+    * compositor's word that brings it back */
+-  if (reopen)
++  if (reopen || nothing_in_sight (priv->toplevel_manager))
+     g_signal_connect_after (priv->home, "configured", G_CALLBACK (on_new_home_configured), NULL);
+ }
+ 
+@@ -699,6 +713,26 @@ setup_primary_monitor_signal_handlers (PhoshShell *self)
+ }
+ 
+ 
++static void
++on_nav_bar_launcher (PhoshShell *self)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++
++  if (priv->home)
++    phosh_home_show_launcher (PHOSH_HOME (priv->home));
++}
++
++
++static void
++on_nav_bar_overview (PhoshShell *self)
++{
++  PhoshShellPrivate *priv = phosh_shell_get_instance_private (self);
++
++  if (priv->home)
++    phosh_home_show_overview (PHOSH_HOME (priv->home));
++}
++
++
+ static void
+ panels_create (PhoshShell *self)
+ {
+@@ -712,6 +746,13 @@ panels_create (PhoshShell *self)
+   g_return_if_fail (monitor);
+ 
+   priv->panels_busy = TRUE;
++  /* Unlike the others it stays when the display is turned */
++  if (!priv->nav_bar) {
++    priv->nav_bar = phosh_nav_bar_new (phosh_wayland_get_zwlr_layer_shell_v1 (wl), monitor);
++    g_signal_connect_object (priv->nav_bar, "launcher", G_CALLBACK (on_nav_bar_launcher), self, G_CONNECT_SWAPPED);
++    g_signal_connect_object (priv->nav_bar, "overview", G_CALLBACK (on_nav_bar_overview), self, G_CONNECT_SWAPPED);
++    gtk_widget_set_visible (priv->nav_bar, TRUE);
++  }
+   top_panels_create (self, monitor);
+ 
+   /* Home is created after the top-panel so it honors its exclusive zone */
+@@ -875,6 +916,7 @@ phosh_shell_dispose (GObject *object)
+ 
+   g_clear_handle_id (&priv->panels_outdated_id, g_source_remove);
+   panels_dispose (self);
++  g_clear_pointer (&priv->nav_bar, phosh_cp_widget_destroy);
+   g_clear_pointer (&priv->faders, g_ptr_array_unref);
+ 
+   g_clear_pointer (&priv->notification_banner, phosh_cp_widget_destroy);
+@@ -966,7 +1008,7 @@ on_num_toplevels_changed (PhoshShell           *self,
+ 
+   priv = phosh_shell_get_instance_private (self);
+   /* all toplevels gone, show the overview */
+-  if (!phosh_toplevel_manager_get_num_toplevels (toplevel_manager))
++  if (nothing_in_sight (toplevel_manager))
+     phosh_home_set_state (PHOSH_HOME (priv->home), PHOSH_HOME_STATE_UNFOLDED);
+ }
+ 
+@@ -1832,6 +1874,7 @@ phosh_shell_set_primary_monitor (PhoshShell *self, PhoshMonitor *monitor)
+ 
+   /* Move panels to the new monitor by recreating the layer-shell surfaces */
+   panels_dispose (self);
++  g_clear_pointer (&priv->nav_bar, phosh_cp_widget_destroy);
+   if (monitor)
+     panels_create (self);
+ 
+@@ -2690,11 +2733,11 @@ phosh_shell_get_usable_area (PhoshShell *self, int *x, int *y, int *width, int *
+   case PHOSH_MONITOR_TRANSFORM_FLIPPED:
+   case PHOSH_MONITOR_TRANSFORM_FLIPPED_180:
+     w = mode->width / scale;
+-    h = mode->height / scale - PHOSH_TOP_BAR_HEIGHT - PHOSH_HOME_BAR_HEIGHT;
++    h = mode->height / scale - PHOSH_TOP_BAR_HEIGHT - PHOSH_HOME_BAR_HEIGHT - PHOSH_NAV_BAR_HEIGHT;
+     break;
+   default:
+     w = mode->height / scale;
+-    h = mode->width / scale - PHOSH_TOP_BAR_HEIGHT - PHOSH_HOME_BAR_HEIGHT;
++    h = mode->width / scale - PHOSH_TOP_BAR_HEIGHT - PHOSH_HOME_BAR_HEIGHT - PHOSH_NAV_BAR_HEIGHT;
+     break;
+   }
+ 
+diff --git a/src/toplevel.c b/src/toplevel.c
+index baf929e..d389cbd 100644
+--- a/src/toplevel.c
++++ b/src/toplevel.c
+@@ -44,7 +44,7 @@ struct _PhoshToplevel {
+   GObject parent;
+   struct zwlr_foreign_toplevel_handle_v1 *handle;
+   struct zwlr_foreign_toplevel_handle_v1 *parent_handle;
+-  gboolean configured, activated, maximized, fullscreen;
++  gboolean configured, activated, maximized, fullscreen, minimized;
+   char *title;
+   char *app_id;
+ };
+@@ -108,7 +108,7 @@ handle_zwlr_foreign_toplevel_handle_state(
+ {
+   PhoshToplevel *self = data;
+   enum zwlr_foreign_toplevel_handle_v1_state *value;
+-  gboolean activated = FALSE, maximized = FALSE, fullscreen = FALSE;
++  gboolean activated = FALSE, maximized = FALSE, fullscreen = FALSE, minimized = FALSE;
+ 
+   g_return_if_fail (PHOSH_IS_TOPLEVEL (self));
+   wl_array_for_each (value, state) {
+@@ -123,8 +123,13 @@ handle_zwlr_foreign_toplevel_handle_state(
+     if (*value == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN) {
+       fullscreen = TRUE;
+     }
++    if (*value == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED) {
++      minimized = TRUE;
++    }
+   }
+ 
++  self->minimized = minimized;
++
+   if (self->activated != activated) {
+     self->activated = activated;
+     g_object_notify_by_pspec (G_OBJECT (self), props[PHOSH_TOPLEVEL_PROP_ACTIVATED]);
+@@ -440,6 +445,19 @@ phosh_toplevel_is_fullscreen (PhoshToplevel *self)
+   return self->fullscreen;
+ }
+ 
++/**
++ * phosh_toplevel_is_minimized:
++ * @self: The toplevel
++ *
++ * Returns: Whether the window was put away
++ */
++gboolean
++phosh_toplevel_is_minimized (PhoshToplevel *self)
++{
++  g_return_val_if_fail (PHOSH_IS_TOPLEVEL (self), FALSE);
++  return self->minimized;
++}
++
+ 
+ void
+ phosh_toplevel_activate (PhoshToplevel *self, struct wl_seat *seat)
+@@ -456,6 +474,19 @@ phosh_toplevel_close (PhoshToplevel *self)
+   zwlr_foreign_toplevel_handle_v1_close (self->handle);
+ }
+ 
++/**
++ * phosh_toplevel_minimize:
++ * @self: The toplevel
++ *
++ * Put the window away. Activating it brings it back.
++ */
++void
++phosh_toplevel_minimize (PhoshToplevel *self)
++{
++  g_return_if_fail (PHOSH_IS_TOPLEVEL (self));
++  zwlr_foreign_toplevel_handle_v1_set_minimized (self->handle);
++}
++
+ 
+ void
+ phosh_toplevel_fullscreen (PhoshToplevel *self, gboolean fullscreen)
+diff --git a/src/toplevel.h b/src/toplevel.h
+index 4a8d164..d3fe3d2 100644
+--- a/src/toplevel.h
++++ b/src/toplevel.h
+@@ -26,6 +26,8 @@ gboolean phosh_toplevel_is_configured (PhoshToplevel *self);
+ gboolean phosh_toplevel_is_activated (PhoshToplevel *self);
+ gboolean phosh_toplevel_is_maximized (PhoshToplevel *self);
+ gboolean phosh_toplevel_is_fullscreen (PhoshToplevel *self);
++gboolean phosh_toplevel_is_minimized (PhoshToplevel *self);
+ void phosh_toplevel_activate (PhoshToplevel *self, struct wl_seat *seat);
+ void phosh_toplevel_close (PhoshToplevel *self);
++void phosh_toplevel_minimize (PhoshToplevel *self);
+ void phosh_toplevel_fullscreen (PhoshToplevel *self, gboolean fullscreen);
+-- 
+2.43.0
+

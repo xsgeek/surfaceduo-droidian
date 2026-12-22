@@ -1,0 +1,199 @@
+From ace54ef193697c68214d595e498d087337cb2ba4 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:33:03 -0500
+Subject: [PATCH 25/25] view: a window scaled to fit its panel stays at that
+ scale, and comes back
+
+Asked for the panel's size divided by its scale, rounded up, a window gave it
+and was scaled by that a little more, at every frame it drew, until it was
+gone. What gives the size asked for is left alone. When the panel's free area
+changes the window is asked for its size at full scale again.
+---
+ src/view.c         | 72 ++++++++++++++++++++++++++++++++++++++++------
+ src/xdg-toplevel.c |  4 ++-
+ 2 files changed, 66 insertions(+), 10 deletions(-)
+
+diff --git a/src/view.c b/src/view.c
+index 0a50978..67ee088 100644
+--- a/src/view.c
++++ b/src/view.c
+@@ -91,6 +91,8 @@ typedef struct _PhocViewPrivate {
+   struct wl_listener toplevel_handle_request_close;
+   struct wl_listener toplevel_handle_request_minimize;
+   gboolean minimized;
++  struct wlr_box fit_panel;     /* the panel the scale was worked out for */
++  gboolean fit_anew;            /* asked for its size at full scale, not yet answered */
+   /* ext-foreign-toplevel-list */
+   struct wlr_ext_foreign_toplevel_handle_v1 *ext_foreign_toplevel_v1_handle;
+ 
+@@ -743,6 +745,37 @@ phoc_view_get_maximized_box (PhocView *self, PhocOutput *output, struct wlr_box
+ }
+ 
+ 
++static gboolean get_panel_box (PhocView               *self,
++                               PhocViewTileDirection   dir,
++                               PhocOutput             *output,
++                               struct wlr_box         *box);
++
++
++/*
++ * What a window was scaled by to fit its panel holds for that panel only. When
++ * the panel's free area is another - the keyboard went, the device was turned
++ * or folded - the window is asked for the size it takes unscaled, and scaled
++ * anew by what it answers. Until then it is shown as it was.
++ */
++static void
++view_fit_anew (PhocView *self, PhocOutput *output)
++{
++  PhocViewPrivate *priv = phoc_view_get_instance_private (self);
++  PhocViewTileDirection side = priv->tile_direction;
++  struct wlr_box panel;
++
++  if (!output)
++    output = phoc_view_get_output (self);
++  if (!output || !(phoc_view_is_tiled (self) || view_seam_side (self, output, &side)) ||
++      !get_panel_box (self, side, output, &panel) || wlr_box_equal (&panel, &priv->fit_panel))
++    return;
++
++  priv->fit_panel = panel;
++  if (priv->scale < 1.0f)
++    priv->fit_anew = TRUE;
++}
++
++
+ static void
+ view_arrange_maximized (PhocView *self, PhocOutput *output)
+ {
+@@ -752,16 +785,20 @@ view_arrange_maximized (PhocView *self, PhocOutput *output)
+   g_assert (PHOC_IS_VIEW (self));
+   priv = phoc_view_get_instance_private (self);
+ 
++  view_fit_anew (self, output);
+   if (!phoc_view_get_maximized_box (self, output, &box))
+     return;
+   if (view_place_fitted (self, &box))
+     return;
+ 
+   phoc_view_get_geometry (self, &geom);
+-  box.x -= geom.x / priv->scale;
+-  box.y -= geom.y / priv->scale;
++  box.x -= geom.x / (priv->fit_anew ? 1.0 : priv->scale);
++  box.y -= geom.y / (priv->fit_anew ? 1.0 : priv->scale);
+ 
+   phoc_view_move_resize (self, box.x, box.y, box.width, box.height);
++  /* it may have that size already, and nothing to answer */
++  if (priv->fit_anew)
++    view_update_scale (self);
+ }
+ 
+ 
+@@ -886,7 +923,7 @@ phoc_view_get_tiled_box (PhocView               *self,
+ {
+   PhocViewPrivate *priv = phoc_view_get_instance_private (self);
+   struct wlr_box panel;
+-  double s = priv->scale;
++  double s = priv->fit_anew ? 1.0 : priv->scale;
+   int pad = s < 1.0 ? FIT_PAD : 0;
+ 
+   if (!get_panel_box (self, dir, output, &panel))
+@@ -915,16 +952,19 @@ view_arrange_tiled (PhocView *self, PhocOutput *output)
+   g_assert (PHOC_IS_VIEW (self));
+   priv = phoc_view_get_instance_private (self);
+ 
++  view_fit_anew (self, output);
+   if (!phoc_view_get_tiled_box (self, priv->tile_direction, output, &box))
+     return;
+   if (view_place_fitted (self, &box))
+     return;
+ 
+   phoc_view_get_geometry (self, &geom);
+-  box.x -= geom.x / priv->scale;
+-  box.y -= geom.y / priv->scale;
++  box.x -= geom.x / (priv->fit_anew ? 1.0 : priv->scale);
++  box.y -= geom.y / (priv->fit_anew ? 1.0 : priv->scale);
+ 
+   phoc_view_move_resize (self, box.x, box.y, box.width, box.height);
++  if (priv->fit_anew)
++    view_update_scale (self);
+ }
+ 
+ 
+@@ -1448,7 +1488,7 @@ view_place_fitted (PhocView *self, const struct wlr_box *box)
+   struct wlr_box geom;
+   double s = priv->scale, x, y;
+ 
+-  if (s >= 1.0f)
++  if (s >= 1.0f || priv->fit_anew)
+     return FALSE;
+ 
+   phoc_view_get_geometry (self, &geom);
+@@ -1461,9 +1501,9 @@ view_place_fitted (PhocView *self, const struct wlr_box *box)
+    * keyboard up on this panel - lifts the window's bottom over the keyboard
+    * at the same scale, rather than centring the window with its bottom
+    * still under it. */
+-  if (geom.height != box->height && !phoc_view_is_fullscreen (self)) {
++  if ((geom.height != box->height || geom.width < box->width) && !phoc_view_is_fullscreen (self)) {
+     y = floor (box->y - geom.y);
+-    phoc_view_move_resize (self, x, y, geom.width, box->height);
++    phoc_view_move_resize (self, x, y, MAX (geom.width, box->width), box->height);
+     return TRUE;
+   }
+   y = floor (box->y + (box->height - geom.height) / 2.0 - geom.y);
+@@ -1605,6 +1645,7 @@ view_update_scale (PhocView *view)
+     return;
+ 
+   float scalex = 1.0f, scaley = 1.0f, oldscale = priv->scale;
++  gboolean anew = priv->fit_anew;
+   struct wlr_box area = output->usable_area, tile;
+   PhocViewTileDirection side = priv->tile_direction;
+   /* A window on one panel - tiled, or maximized on an output with a seam,
+@@ -1623,7 +1664,20 @@ view_update_scale (PhocView *view)
+      * divided by the scale being worked out */
+     area.width = tile.width + 2 * FIT_PAD;
+     area.height = tile.height + 2 * FIT_PAD;
++
++    /* It gave what it was asked for: it fits at the scale it has. Worked out
++     * from that size, which is the panel's divided by the scale and rounded
++     * up, the scale came out a little smaller, and the window was asked for
++     * a little more, at every frame it drew: it shrank until it was gone. */
++    if (!anew && priv->scale < 1.0f) {
++      struct wlr_box asked;
++
++      if (phoc_view_get_tiled_box (view, side, output, &asked) &&
++          view->box.width <= asked.width && view->box.height <= asked.height)
++        return;
++    }
+   }
++  priv->fit_anew = FALSE;
+ 
+   if (fit_tile || priv->scale_to_fit || phoc_desktop_get_scale_to_fit (desktop)) {
+     scalex = area.width / (float)view->box.width;
+@@ -1642,7 +1696,7 @@ view_update_scale (PhocView *view)
+     priv->scale = 1.0;
+   }
+ 
+-  if (priv->scale != oldscale)
++  if (priv->scale != oldscale || (anew && priv->scale < 1.0f))
+     phoc_view_arrange (view, NULL, TRUE);
+ }
+ 
+diff --git a/src/xdg-toplevel.c b/src/xdg-toplevel.c
+index d9c76dd..b0508b8 100644
+--- a/src/xdg-toplevel.c
++++ b/src/xdg-toplevel.c
+@@ -466,9 +466,11 @@ handle_surface_commit (struct wl_listener *listener, void *data)
+ 
+     if (pending_serial == xdg_toplevel->base->current.configure_serial)
+       self->pending_move_resize_configure_serial = 0;
++  }
+ 
++  /* the answer, be it to a later configure that changed something else */
++  if (pending_serial > 0 && pending_serial <= xdg_toplevel->base->current.configure_serial)
+     phoc_view_update_scale (view);
+-  }
+ 
+   struct wlr_box geometry;
+   phoc_xdg_toplevel_get_geometry (self, &geometry);
+-- 
+2.43.0
+

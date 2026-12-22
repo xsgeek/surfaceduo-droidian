@@ -171,6 +171,10 @@ installed only beside that version (see "Installing" below). On Droidian 102:
   section of `phoc.ini` gives it both
 - 0021 a window is scaled by the size it answered with, not by the one it
   had before a resize
+- 0024 the bar along the bottom is placed before all others and nothing is
+  under it; windows can be minimized; the keyboard is above home
+- 0025 a window scaled to fit its panel no longer shrinks at every frame, and
+  is measured anew when the panel's free area changes
 
 **phosh** (`phosh-patches-0.55/`, on droidian/phosh `group/next/phosh-0.55`,
 bee1861):
@@ -201,6 +205,9 @@ bee1861):
   shell crashed on a call after the display had been turned)
 - 0020 a password prompt keeps what was typed while a finger was asked for
   (`../fingerprint`), and says that the last attempt failed when it asks again
+- 0022 the bar along the bottom: back (`XF86Back` to the window in use), home
+  (all windows put away, the app grid alone) and the keyboard; pulled up it
+  shows the overview. It replaces the home bar and the handle
 
 **The keyboard** (`osk-patches-stevia/`, on droidian's phosh-osk-stevia
 `group/next/phosh-0.55`, cfcbe7a): see below. 0004 follows the display when it
@@ -230,9 +237,9 @@ window will come up on, so home fades out, takes the other panel and
 fades back in while the splash shows on the tapped one - about 0.15 s from
 the tap to the final layout, and nothing moves when the window arrives.
 
-The overview - to switch to a window or close one - is a handle along the
-bottom of the window's panel: pulled up, it brings the overview across
-the display, cards and all, as the home bar does anywhere; a card chosen,
+The overview - to switch to a window or close one - is behind the bar along
+the bottom: pulled up, it brings the overview across
+the display, cards and all; a card chosen,
 or the overview left, puts the desktop back beside the window.
 
 The two-panel shell (item-shell) hides phosh's home, and none of this
