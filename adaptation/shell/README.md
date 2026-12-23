@@ -182,6 +182,8 @@ installed only beside that version (see "Installing" below). On Droidian 102:
 - 0028 the shell can ask for the window in use to be moved to the other panel;
   with the panels stacked the keyboard stands on the lower window instead of
   squeezing it into what is left above
+- 0029 with the android renderer the display is drawn again after a new mode;
+  folded to one panel it kept the old picture until it was turned or woken
 
 **phosh** (`phosh-patches-0.55/`, on droidian/phosh `group/next/phosh-0.55`,
 bee1861):

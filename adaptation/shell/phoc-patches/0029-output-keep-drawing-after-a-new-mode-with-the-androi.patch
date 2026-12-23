@@ -1,0 +1,43 @@
+From 2f35c1a5d97a437ff85bbc08ceb1ef97577bc012 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 08:16:27 -0500
+Subject: [PATCH] output: keep drawing after a new mode with the android
+ renderer
+
+wlroots takes a frame to be pending after every commit and waits for the
+backend's frame event. The hwcomposer backend sends one after a buffer or a
+transform only, and with the android renderer a mode is committed without a
+buffer. So nothing was drawn after folding to one panel: the display kept the
+picture of both, until it was turned or woken. Don't wait for that frame and
+ask for a new one.
+---
+ src/output.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/output.c b/src/output.c
+index 914d5d5..2872b5d 100644
+--- a/src/output.c
++++ b/src/output.c
+@@ -941,6 +941,19 @@ phoc_output_handle_commit (struct wl_listener *listener, void *data)
+     }
+   }
+ 
++  /* wlroots counts on a frame event after every commit. The hwcomposer backend
++   * sends one after a buffer or a transform only, and with the android renderer
++   * a mode comes without a buffer: nothing would be drawn again until the
++   * display is turned or wakes. */
++  if (wlr_renderer_is_android (self->wlr_output->renderer) &&
++      (event->state->committed & (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_SCALE)) &&
++      !(event->state->committed & (WLR_OUTPUT_STATE_BUFFER |
++                                   WLR_OUTPUT_STATE_TRANSFORM |
++                                   WLR_OUTPUT_STATE_ENABLED))) {
++    self->wlr_output->frame_pending = false;
++    wlr_output_schedule_frame (self->wlr_output);
++  }
++
+   if (event->state->committed & (WLR_OUTPUT_STATE_MODE |
+                                  WLR_OUTPUT_STATE_SCALE |
+                                  WLR_OUTPUT_STATE_TRANSFORM)) {
+-- 
+2.43.0
+
