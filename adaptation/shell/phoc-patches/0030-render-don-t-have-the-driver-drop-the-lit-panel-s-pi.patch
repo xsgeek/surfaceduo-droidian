@@ -1,0 +1,35 @@
+From 6b2bca7ef1f4a0ff440c9114fda6b7ae86955c76 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 08:36:23 -0500
+Subject: [PATCH 30/31] render: don't have the driver drop the lit panel's
+ picture
+
+The android renderer tells the driver which region of the buffer is drawn to,
+and what is drawn elsewhere is lost. With one panel that region started at the
+buffer's left edge, over the dark panel, while the picture goes to the right
+one: it was black.
+---
+ src/render.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/render.c b/src/render.c
+index 9c4a2e9..5a10e57 100644
+--- a/src/render.c
++++ b/src/render.c
+@@ -544,7 +544,12 @@ phoc_renderer_render_output (PhocRenderer *self, PhocOutput *output, PhocRenderC
+ 
+   pixman_region32_copy (&transformed_damage, damage);
+   phoc_output_transform_damage (output, &transformed_damage);
+-  wlr_output_handle_damage(wlr_output, &transformed_damage);
++  /* The android renderer has the driver drop what is drawn outside of this
++   * region of the buffer. The damage of one panel starts at that panel's
++   * corner, not the buffer's: it would keep the dark panel and drop the lit
++   * one. Not told, the driver keeps all of it. */
++  if (!phoc_output_is_one_panel (output))
++    wlr_output_handle_damage(wlr_output, &transformed_damage);
+ 
+   wlr_render_pass_add_rect (ctx->render_pass,
+                             &(struct wlr_render_rect_options){
+-- 
+2.43.0
+

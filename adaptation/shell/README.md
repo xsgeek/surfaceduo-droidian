@@ -184,6 +184,9 @@ installed only beside that version (see "Installing" below). On Droidian 102:
   squeezing it into what is left above
 - 0029 with the android renderer the display is drawn again after a new mode;
   folded to one panel it kept the old picture until it was turned or woken
+- 0030 what is drawn for one panel is no longer dropped by the graphics driver
+- 0031 both panels are powered before going to sleep folded; without that the
+  display service stands still for over ten seconds after waking
 
 **phosh** (`phosh-patches-0.55/`, on droidian/phosh `group/next/phosh-0.55`,
 bee1861):

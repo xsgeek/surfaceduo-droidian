@@ -1,0 +1,63 @@
+From f45f0c56940b7338dc25286d1e87cccb149405df Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 08:36:23 -0500
+Subject: [PATCH 31/31] output: power both panels before going to sleep folded
+
+Asleep with one panel powered off by the vendor's display service, that
+service and all drawing stood still for more than ten seconds the next time a
+panel was switched after waking.
+---
+ src/output.c | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/src/output.c b/src/output.c
+index 2872b5d..99ab965 100644
+--- a/src/output.c
++++ b/src/output.c
+@@ -2136,6 +2136,33 @@ phoc_handle_output_manager_test (struct wl_listener *listener, void *data)
+ }
+ 
+ 
++/*
++ * Folded to one panel the other one can be powered off, by the vendor's
++ * display service (sfduo-one-panel). Put to sleep like that, the service wakes
++ * both, and the next time it is asked to switch a panel it - and all drawing -
++ * stands still for more than ten seconds. So both are powered when it goes to
++ * sleep. Whoever switched the panel off does so again after waking.
++ */
++static void
++power_both_panels (PhocOutput *self)
++{
++  const char *argv[] = {
++    "timeout", "2", "binder-call", "-d", "/dev/hwbinder",
++    "vendor.surface.displaytopology@1.0::IDisplayTopology/default",
++    "1", "2", "reply", "i32", NULL
++  };
++  g_autoptr (GError) err = NULL;
++
++  if (!wlr_renderer_is_android (self->wlr_output->renderer) || !phoc_output_is_one_panel (self))
++    return;
++
++  if (!g_spawn_sync (NULL, (char **)argv, NULL,
++                     G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
++                     NULL, NULL, NULL, NULL, NULL, &err))
++    g_warning ("Can't power both panels: %s", err->message);
++}
++
++
+ void
+ phoc_output_handle_output_power_manager_set_mode (struct wl_listener *listener, void *data)
+ {
+@@ -2165,6 +2192,9 @@ phoc_output_handle_output_power_manager_set_mode (struct wl_listener *listener,
+   if (enable == current)
+     return;
+ 
++  if (!enable)
++    power_both_panels (self);
++
+   wlr_output_state_init (&pending);
+   wlr_output_state_set_enabled (&pending, enable);
+ 
+-- 
+2.43.0
+
