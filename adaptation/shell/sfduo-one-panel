@@ -7,8 +7,10 @@ Opened past 220 degrees only the right panel - the one with the camera -
 faces the user. sfduo-posture says when that is so, and the output is given the
 mode of one panel: the port's phoc then shows it on the right one, reads touch
 from there only, and everything above it sees an ordinary display of that size.
-The left panel stays black and its light is turned off. Opened again, the
-output is the whole display.
+The left panel is black, its light is turned off and so is the panel itself:
+the vendor's display service has a switch for that (binder-call, from
+libgbinder-tools; without it only the light goes). Opened again, the output is
+the whole display.
 
 Whatever goes wrong ends with both panels on: this ending, or sfduo-posture
 leaving the bus.
@@ -28,6 +30,13 @@ TRIES = 5
 
 LIGHT = os.environ.get("SFDUO_BACKLIGHT", "/sys/class/backlight")
 DARK, LIT = LIGHT + "/panel0-backlight/", LIGHT + "/panel1-backlight/"
+
+# setComposition is call 1, getComposition call 2. 0 would be the left panel only
+SWITCH = ["binder-call", "-d", "/dev/hwbinder",
+          "vendor.surface.displaytopology@1.0::IDisplayTopology/default"]
+RIGHT_ONLY, BOTH = 1, 2
+DRM = os.environ.get("SFDUO_DRM", "/sys/class/drm")
+DARK_POWER, LIT_POWER = DRM + "/card0-DSI-1/dpms", DRM + "/card0-DSI-2/dpms"
 
 POSTURE, POSTURE_PATH = "org.sfduo.Posture", "/org/sfduo/Posture"
 DISPLAY, DISPLAY_PATH = "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig"
@@ -66,6 +75,25 @@ def set_level(panel, value):
         log(f"brightness: {err}")
 
 
+def switch(*args):
+    """What the vendor's display service answers, the status first; None if it doesn't"""
+    try:
+        done = subprocess.run(SWITCH + [str(a) for a in args], capture_output=True, text=True, timeout=5)
+        answer = [int(word) for word in done.stdout.split()]    # its exit code says nothing
+    except (OSError, ValueError, subprocess.TimeoutExpired) as err:
+        log(f"panel power: {err}")
+        return None
+    return answer if answer and answer[0] == 0 else None
+
+
+def powered(panel):
+    try:
+        with open(panel) as fp:
+            return fp.read().strip() == "On"
+    except OSError:
+        return None
+
+
 class OnePanel:
     def __init__(self):
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -74,6 +102,11 @@ class OnePanel:
         self.tries = 0
         self.retry = None
         self.dark = self.get(DISPLAY, DISPLAY_PATH, "PowerSaveMode") not in (0, None)
+        self.checks = 0
+        self.check = None
+        # turned off by us; one that was killed may have left it so
+        self.cut = (switch(2, "reply", "i32", "i32") or [0, BOTH])[1] == RIGHT_ONLY
+        self.power()
         self.watch_light()
         for name, path, callback in ((POSTURE, POSTURE_PATH, self.on_posture),
                                      (DISPLAY, DISPLAY_PATH, self.on_display)):
@@ -126,6 +159,7 @@ class OnePanel:
             self.tries = 0
             self.apply()
             self.put_out()
+            self.power()
 
     def apply(self):
         if self.retry:
@@ -136,10 +170,13 @@ class OnePanel:
         if self.is_one is None and not self.want:
             self.is_one = False     # it comes up whole
             return
+        if not self.want:
+            self.power(False)       # first, so that there is something to show it on
         if set_mode(ONE if self.want else WHOLE):
             self.is_one = self.want
             log("one panel" if self.is_one else "both panels")
             self.put_out() if self.is_one else self.light_up()
+            self.power()
             return
         self.tries += 1
         if self.tries < TRIES:
@@ -150,6 +187,44 @@ class OnePanel:
     def again(self):
         self.retry = None
         self.apply()
+        return GLib.SOURCE_REMOVE
+
+    # ---- the left panel's power ------------------------------------------------
+
+    def power(self, off=None):
+        """Turn the left panel off or on, and see to it that it is"""
+        off = bool(self.is_one) if off is None else off
+        if self.dark or not (off or self.cut):
+            return
+        if powered(DARK_POWER) == off:
+            switch(1, RIGHT_ONLY if off else BOTH, "reply", "i32")
+        self.cut = True
+        self.checks = 0
+        self.check_later()
+
+    def check_later(self):
+        if self.check:
+            GLib.source_remove(self.check)
+        self.check = GLib.timeout_add(700, self.check_power)
+
+    def check_power(self):
+        self.check = None
+        off, on = bool(self.is_one), powered(DARK_POWER)
+        if self.dark or on is None:             # waking comes back to power()
+            return GLib.SOURCE_REMOVE
+        awake = powered(LIT_POWER)              # it takes both a moment
+        if awake and on != off:
+            if not off:
+                self.cut = False
+                self.light_up()
+            return GLib.SOURCE_REMOVE
+        self.checks += 1
+        if self.checks > 2 * TRIES:
+            log(f"the left panel stays {'on' if on else 'off'}")
+            return GLib.SOURCE_REMOVE
+        if awake:
+            switch(1, RIGHT_ONLY if off else BOTH, "reply", "i32")
+        self.check_later()
         return GLib.SOURCE_REMOVE
 
     # ---- the left panel's light --------------------------------------------------
@@ -188,6 +263,9 @@ class OnePanel:
     def stop(self):
         if self.is_one:
             log("ending: both panels")
+        if self.cut:
+            switch(1, BOTH, "reply", "i32")
+        if self.is_one:
             set_mode(WHOLE)
             self.light_up()
 
