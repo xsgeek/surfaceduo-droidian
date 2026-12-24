@@ -229,6 +229,8 @@ bee1861):
   use to the other one (needs phoc 0028)
 - 0024 the power button does not blank the display while the hinge turns
   and for a second after (`sfduo-posture`): the hand that folds hits it
+- 0025 the home button tapped twice shows the overview, like pulling the bar up;
+  a single tap waits 250 ms for the second
 
 **The keyboard** (`osk-patches-stevia/`, on droidian's phosh-osk-stevia
 `group/next/phosh-0.55`, cfcbe7a): see below. 0004 follows the display when it

@@ -1,0 +1,126 @@
+From eddb4b48740815b3d3d90c05e7618cef65e62cb3 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:21:58 -0500
+Subject: [PATCH] nav-bar: home tapped twice shows the overview
+
+Pulling the bar up is hard to hit, and at times the app gets the swipe. Two
+taps on the home button do the same: what runs, over the app grid. One tap
+puts all windows away, so it now waits 250 ms for a second one first.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/nav-bar.c | 50 ++++++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 44 insertions(+), 6 deletions(-)
+
+diff --git a/src/nav-bar.c b/src/nav-bar.c
+index af3efd3..536e242 100755
+--- a/src/nav-bar.c
++++ b/src/nav-bar.c
+@@ -27,12 +27,14 @@
+  * A bar along the bottom of the display that is always there: back, home and
+  * the keyboard, and on two panels a button that moves the active window to the
+  * other one. Nothing else gets the strip it stands on - the compositor
+- * places it first and everybody else above it. Pulled up it asks for the
+- * overview.
++ * places it first and everybody else above it. Pulled up, or with home tapped
++ * twice, it asks for the overview.
+  */
+ 
+ #define ICON_SIZE    15
+ #define PULL         20
++/* How long a tap on home waits for a second one, in ms */
++#define DOUBLE_TAP  250
+ 
+ typedef enum {
+   BUTTON_BACK,
+@@ -57,6 +59,8 @@ struct _PhoshNavBar {
+   GtkGesture                  *taps[N_BUTTONS];
+   GtkGesture                  *pull;
+   gboolean                     pulled;
++  guint                        home_id;
++  gboolean                     home_again;
+   PhoshMonitor                *monitor;
+   struct zwp_virtual_keyboard_v1 *keyboard;
+ };
+@@ -230,9 +234,42 @@ set_pressed (GtkGesture *gesture, gboolean pressed)
+ 
+ 
+ static void
+-on_pressed (GtkGesture *gesture)
++on_home_timeout (gpointer data)
++{
++  PhoshNavBar *self = PHOSH_NAV_BAR (data);
++
++  self->home_id = 0;
++  g_signal_emit (self, signals[LAUNCHER], 0);
++}
++
++
++/* One tap puts all windows away, so it waits to see that there's no second one.
++ * The gesture counts taps too, but wants them closer together than a finger
++ * hits. */
++static void
++on_home_released (PhoshNavBar *self)
++{
++  if (self->home_again) {
++    self->home_again = FALSE;
++    g_signal_emit (self, signals[OVERVIEW], 0);
++    return;
++  }
++
++  self->home_id = g_timeout_add_once (DOUBLE_TAP, on_home_timeout, self);
++  g_source_set_name_by_id (self->home_id, "[phosh] nav bar home");
++}
++
++
++static void
++on_pressed (GtkGesture *gesture, int n_press, double x, double y, PhoshNavBar *self)
+ {
+   set_pressed (gesture, TRUE);
++
++  /* whatever is pressed next, the tap before it is settled */
++  self->home_again = self->home_id && gesture == self->taps[BUTTON_HOME];
++  if (self->home_id && !self->home_again)
++    g_signal_emit (self, signals[LAUNCHER], 0);
++  g_clear_handle_id (&self->home_id, g_source_remove);
+ }
+ 
+ 
+@@ -257,7 +294,7 @@ on_released (GtkGesture *gesture, int n_press, double x, double y, PhoshNavBar *
+     if (i == BUTTON_BACK)
+       send_back (self);
+     else if (i == BUTTON_HOME)
+-      g_signal_emit (self, signals[LAUNCHER], 0);
++      on_home_released (self);
+     else if (i == BUTTON_MOVE)
+       move_window ();
+     else
+@@ -350,7 +387,7 @@ phosh_nav_bar_constructed (GObject *object)
+     self->buttons[i] = button;
+     self->icons[i] = icon;
+     self->taps[i] = gtk_gesture_multi_press_new (button);
+-    g_signal_connect (self->taps[i], "pressed", G_CALLBACK (on_pressed), NULL);
++    g_signal_connect (self->taps[i], "pressed", G_CALLBACK (on_pressed), self);
+     g_signal_connect (self->taps[i], "end", G_CALLBACK (on_ended), NULL);
+     g_signal_connect (self->taps[i], "cancel", G_CALLBACK (on_ended), NULL);
+     g_signal_connect (self->taps[i], "released", G_CALLBACK (on_released), self);
+@@ -378,6 +415,7 @@ phosh_nav_bar_dispose (GObject *object)
+ {
+   PhoshNavBar *self = PHOSH_NAV_BAR (object);
+ 
++  g_clear_handle_id (&self->home_id, g_source_remove);
+   for (int i = 0; i < N_BUTTONS; i++)
+     g_clear_object (&self->taps[i]);
+   g_clear_object (&self->pull);
+@@ -406,7 +444,7 @@ phosh_nav_bar_class_init (PhoshNavBarClass *klass)
+   /**
+    * PhoshNavBar::overview:
+    *
+-   * The bar was pulled up
++   * The bar was pulled up, or the home button tapped twice
+    */
+   signals[OVERVIEW] = g_signal_new ("overview", G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST,
+                                     0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+-- 
+2.43.0
+
