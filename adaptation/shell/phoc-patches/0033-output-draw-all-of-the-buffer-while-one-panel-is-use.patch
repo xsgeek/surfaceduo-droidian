@@ -1,0 +1,80 @@
+From 1d860c9b8899e41336315a7c6b26736639a95979 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:08:00 -0500
+Subject: [PATCH] output: draw all of the buffer while one panel is used
+
+With one panel the android renderer isn't told which region is drawn to, and
+the driver then keeps nothing of what the buffer held. A small change, like
+the clock's or a notification's, left the rest of the graphics chip's tiles
+around it lost or in the wrong place, the bar along the bottom missing among
+others, until something had all of it drawn again. So all of it is drawn
+each time.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/output.c | 21 ++++++++++-----------
+ src/render.c |  2 +-
+ 2 files changed, 11 insertions(+), 12 deletions(-)
+
+diff --git a/src/output.c b/src/output.c
+index b63ec6f..d49458d 100644
+--- a/src/output.c
++++ b/src/output.c
+@@ -84,7 +84,6 @@ typedef struct _PhocOutputPrivate {
+   /* The size the output came up with: the whole display */
+   int                    full_width;
+   int                    full_height;
+-  guint                  clear_frames;
+   gboolean               one_panel;
+   /* The buffer being committed for one panel (android) */
+   struct wlr_buffer     *panel_buffer;
+@@ -783,15 +782,16 @@ phoc_output_draw (PhocOutput *self)
+   if (one_panel) {
+     struct wlr_box panel = get_panel (self);
+ 
+-    /* Nothing is left on the other panel, in any of the buffers */
+-    if (priv->clear_frames) {
+-      priv->clear_frames--;
+-      wlr_render_pass_add_rect (render_pass, &(struct wlr_render_rect_options){
+-        .box = { .width = panel.x, .height = panel.height },
+-        .color = { .a = 1.0 },
+-        .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+-      });
+-    }
++    /* The driver isn't told which region is drawn to (render.c) and keeps
++     * nothing of what the buffer held: around a small change, the rest of the
++     * graphics chip's tiles was lost or came back in the wrong place. So all of
++     * the buffer is drawn each time, the other panel black. */
++    buffer_age = 0;
++    wlr_render_pass_add_rect (render_pass, &(struct wlr_render_rect_options){
++      .box = { .width = panel.x, .height = panel.height },
++      .color = { .a = 1.0 },
++      .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
++    });
+     render_pass = phoc_panel_pass_new (render_pass, &panel);
+   }
+ 
+@@ -936,7 +936,6 @@ phoc_output_handle_commit (struct wl_listener *listener, void *data)
+                  one_panel ? "one panel" : "the whole display");
+       priv->one_panel = one_panel;
+       self->one_panel_serial++;
+-      priv->clear_frames = 5;
+     }
+   }
+ 
+diff --git a/src/render.c b/src/render.c
+index 5a10e57..d642045 100644
+--- a/src/render.c
++++ b/src/render.c
+@@ -547,7 +547,7 @@ phoc_renderer_render_output (PhocRenderer *self, PhocOutput *output, PhocRenderC
+   /* The android renderer has the driver drop what is drawn outside of this
+    * region of the buffer. The damage of one panel starts at that panel's
+    * corner, not the buffer's: it would keep the dark panel and drop the lit
+-   * one. Not told, the driver keeps all of it. */
++   * one. So it isn't told, and phoc_output_draw() has all of it drawn. */
+   if (!phoc_output_is_one_panel (output))
+     wlr_output_handle_damage(wlr_output, &transformed_damage);
+ 
+-- 
+2.43.0
+

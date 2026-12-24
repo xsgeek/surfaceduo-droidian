@@ -189,6 +189,9 @@ installed only beside that version (see "Installing" below). On Droidian 102:
   display service stands still for over ten seconds after waking
 - 0032 screenshots of one panel are read from where that panel is in the
   buffer, instead of failing
+- 0033 with one panel all of the buffer is drawn each time: the driver keeps
+  nothing around a small change, and the picture was scrambled by a
+  notification or the clock
 
 **phosh** (`phosh-patches-0.55/`, on droidian/phosh `group/next/phosh-0.55`,
 bee1861):
@@ -224,6 +227,8 @@ bee1861):
   shows the overview. It replaces the home bar and the handle
 - 0023 a fourth button on that bar, with two panels in use: moves the window in
   use to the other one (needs phoc 0028)
+- 0024 the power button does not blank the display while the hinge turns
+  and for a second after (`sfduo-posture`): the hand that folds hits it
 
 **The keyboard** (`osk-patches-stevia/`, on droidian's phosh-osk-stevia
 `group/next/phosh-0.55`, cfcbe7a): see below. 0004 follows the display when it

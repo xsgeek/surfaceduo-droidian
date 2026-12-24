@@ -1,0 +1,123 @@
+From e2fb5a539c7c9a20f0565f83f0025a10cb7a2ee1 Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:08:00 -0500
+Subject: [PATCH] screen-saver-manager: ignore the power button while the hinge
+ turns
+
+Whoever folds a device with a hinge, or opens it, easily hits the power button
+on its edge, and the display went dark in their hands. While sfduo-posture says
+that the hinge is moving, and for a second after, the button doesn't blank the
+display. Waking it and the long press are as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/screen-saver-manager.c | 58 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+
+diff --git a/src/screen-saver-manager.c b/src/screen-saver-manager.c
+index a7aed65..cec7e04 100644
+--- a/src/screen-saver-manager.c
++++ b/src/screen-saver-manager.c
+@@ -23,6 +23,11 @@
+ 
+ #define LONG_PRESS_TIMEOUT 1 /* seconds */
+ 
++/* How long after its hinge turned the power button is taken to be hit by the hand that turned it */
++#define HINGE_GRACE (1 * G_USEC_PER_SEC)
++#define HINGE_BUS_NAME "org.sfduo.Posture"
++#define HINGE_OBJECT_PATH "/org/sfduo/Posture"
++
+ /**
+  * PhoshScreenSaverManager:
+  *
+@@ -82,6 +87,9 @@ typedef struct _PhoshScreenSaverManager
+ 
+   /* Power button */
+   guint    long_press_id;
++  guint    hinge_id;
++  gboolean hinge_moving;
++  gint64   hinge_moved_at;
+ 
+   GSettings *settings;
+   gboolean lock_enabled;
+@@ -175,6 +183,29 @@ screen_saver_set_active (PhoshScreenSaverManager *self, gboolean active, gboolea
+ }
+ 
+ 
++/* The hinge of a device made of two halves, from the session's sfduo-posture. Without it nothing comes. */
++static void
++on_hinge_changed (GDBusConnection *connection,
++                  const char      *sender_name,
++                  const char      *object_path,
++                  const char      *interface_name,
++                  const char      *signal_name,
++                  GVariant        *parameters,
++                  gpointer         data)
++{
++  PhoshScreenSaverManager *self = PHOSH_SCREEN_SAVER_MANAGER (data);
++  g_autoptr (GVariant) changed = NULL;
++
++  if (!g_variant_is_of_type (parameters, G_VARIANT_TYPE ("(sa{sv}as)")))
++    return;
++
++  changed = g_variant_get_child_value (parameters, 1);
++  g_variant_lookup (changed, "Moving", "b", &self->hinge_moving);
++  if (self->hinge_moving)
++    self->hinge_moved_at = g_get_monotonic_time ();
++}
++
++
+ static gboolean
+ on_long_press (gpointer data)
+ {
+@@ -227,6 +258,13 @@ on_power_button_pressed (GSimpleAction *action, GVariant *param, gpointer data)
+   if (self->long_press_id == 0)
+     return;
+ 
++  /* Whoever folds or opens the device easily hits the button on its edge */
++  if (self->hinge_moved_at && g_get_monotonic_time () - self->hinge_moved_at < HINGE_GRACE) {
++    g_debug ("Power button released while the hinge turns, ignoring it");
++    g_clear_handle_id (&self->long_press_id, g_source_remove);
++    return;
++  }
++
+   g_debug ("Power button released, activating screensaver");
+   screen_saver_set_active (self, TRUE, self->lock_enabled);
+ 
+@@ -623,6 +661,18 @@ on_bus_acquired (GDBusConnection *connection,
+                                     connection,
+                                     "/org/gnome/ScreenSaver",
+                                     NULL);
++
++  if (!self->hinge_id)
++    self->hinge_id = g_dbus_connection_signal_subscribe (connection,
++                                                         HINGE_BUS_NAME,
++                                                         "org.freedesktop.DBus.Properties",
++                                                         "PropertiesChanged",
++                                                         HINGE_OBJECT_PATH,
++                                                         HINGE_BUS_NAME,
++                                                         G_DBUS_SIGNAL_FLAGS_NONE,
++                                                         on_hinge_changed,
++                                                         self,
++                                                         NULL);
+ }
+ 
+ 
+@@ -641,6 +691,14 @@ phosh_screen_saver_manager_dispose (GObject *object)
+   phosh_clear_fd (&self->inhibit_pwr_btn_fd, NULL);
+   phosh_clear_fd (&self->inhibit_suspend_fd, NULL);
+ 
++  if (self->hinge_id) {
++    GDBusConnection *connection = g_dbus_interface_skeleton_get_connection (G_DBUS_INTERFACE_SKELETON (self));
++
++    if (connection)
++      g_dbus_connection_signal_unsubscribe (connection, self->hinge_id);
++    self->hinge_id = 0;
++  }
++
+   if (g_dbus_interface_skeleton_get_object_path (G_DBUS_INTERFACE_SKELETON (self)))
+     g_dbus_interface_skeleton_unexport (G_DBUS_INTERFACE_SKELETON (self));
+ 
+-- 
+2.43.0
+
