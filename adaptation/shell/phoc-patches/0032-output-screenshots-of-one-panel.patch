@@ -1,0 +1,116 @@
+From de7e4c97b7e974fe43348a0c0de87261f200a1be Mon Sep 17 00:00:00 2001
+From: xsgeek <xsgeek@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:48:39 -0500
+Subject: [PATCH] output: screenshots of one panel
+
+wlroots copies an output from the left edge of its buffer. With one panel that
+is the dark one, so the copy was made to fail. Now reading starts where the
+panel in use does: wlroots' wlr_renderer_read_pixels() is replaced by our own,
+that adds the panel's offset while the output tells of its commit.
+---
+ src/one-panel.c | 42 ++++++++++++++++++++++++++++++++++++++++++
+ src/one-panel.h |  1 +
+ src/output.c    |  7 +++----
+ 3 files changed, 46 insertions(+), 4 deletions(-)
+
+diff --git a/src/one-panel.c b/src/one-panel.c
+index 4cc392a..f879245 100644
+--- a/src/one-panel.c
++++ b/src/one-panel.c
+@@ -8,6 +8,7 @@
+ 
+ #include "one-panel.h"
+ 
++#include <gmodule.h>
+ #include <math.h>
+ #include <pixman.h>
+ #include <wlr/render/interface.h>
+@@ -117,6 +118,47 @@ phoc_panel_pass_new (struct wlr_render_pass *inner, const struct wlr_box *panel)
+ }
+ 
+ 
++/* Where in the bound buffer reading starts, see phoc_panel_set_read_offset() */
++static int read_offset_x;
++
++/**
++ * phoc_panel_set_read_offset:
++ * @x: Where the panel starts in the buffer, 0 for the whole buffer
++ *
++ * wlroots copies an output for a screenshot from the left edge of the output's
++ * buffer. Until reset, reading starts @x further right.
++ */
++void
++phoc_panel_set_read_offset (int x)
++{
++  read_offset_x = x;
++}
++
++
++/*
++ * Takes the place of wlroots' function of that name, for wlroots' own calls
++ * too: its screenshots have no other way to be told of the offset.
++ */
++G_MODULE_EXPORT bool
++wlr_renderer_read_pixels (struct wlr_renderer *renderer,
++                          uint32_t             fmt,
++                          uint32_t             stride,
++                          uint32_t             width,
++                          uint32_t             height,
++                          uint32_t             src_x,
++                          uint32_t             src_y,
++                          uint32_t             dst_x,
++                          uint32_t             dst_y,
++                          void                *data)
++{
++  if (!renderer->impl->read_pixels)
++    return false;
++
++  return renderer->impl->read_pixels (renderer, fmt, stride, width, height,
++                                      src_x + read_offset_x, src_y, dst_x, dst_y, data);
++}
++
++
+ static gboolean
+ map_axis (double *v, double full, double start, double length, gboolean clamp)
+ {
+diff --git a/src/one-panel.h b/src/one-panel.h
+index cead044..888c5d3 100644
+--- a/src/one-panel.h
++++ b/src/one-panel.h
+@@ -13,6 +13,7 @@ G_BEGIN_DECLS
+ 
+ struct wlr_render_pass *phoc_panel_pass_new     (struct wlr_render_pass *inner,
+                                                  const struct wlr_box   *panel);
++void                    phoc_panel_set_read_offset (int x);
+ gboolean                phoc_panel_map_position (const struct wlr_box     *panel,
+                                                  int                       full_width,
+                                                  int                       full_height,
+diff --git a/src/output.c b/src/output.c
+index 99ab965..b63ec6f 100644
+--- a/src/output.c
++++ b/src/output.c
+@@ -825,7 +825,7 @@ phoc_output_draw (PhocOutput *self)
+     priv->panel_buffer = buffer;
+   committed = wlr_output_commit_state (wlr_output, &pending);
+   if (one_panel) {
+-    buffer->width = wlr_output->width;
++    phoc_panel_set_read_offset (0);
+     priv->panel_buffer = NULL;
+   }
+   if (!committed)
+@@ -924,10 +924,9 @@ phoc_output_handle_commit (struct wl_listener *listener, void *data)
+   struct wlr_output_event_commit *event = data;
+ 
+   /* Whoever wants to copy the output is told next, and would have the renderer
+-   * read the buffer from its left edge, the dark panel. Too small to hold what
+-   * they want, the copy fails instead. */
++   * read the buffer from its left edge, the dark panel */
+   if (priv->panel_buffer && event->state->buffer == priv->panel_buffer)
+-    priv->panel_buffer->width = 0;
++    phoc_panel_set_read_offset (get_panel (self).x);
+ 
+   if (event->state->committed & WLR_OUTPUT_STATE_MODE) {
+     gboolean one_panel = phoc_output_is_one_panel (self);
+-- 
+2.43.0
+
