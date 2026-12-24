@@ -134,7 +134,7 @@ class Posture:
         self.registration = None
         self.poller = None
         self.dark = False             # the display is off: nothing is read
-        self.fresh = False            # the first reading after the dark stands as it is
+        self.fresh = True             # the first reading, also after the dark, stands as it is
 
         node = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION)
         self.registration = self.session.register_object(
