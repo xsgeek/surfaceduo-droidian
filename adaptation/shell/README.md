@@ -188,7 +188,7 @@ installed only beside that version (see "Installing" below). On Droidian 102:
 - 0031 both panels are powered before going to sleep folded; without that the
   display service stands still for over ten seconds after waking
 - 0032 screenshots of one panel are read from where that panel is in the
-  buffer, instead of failing (tested in the simulator only, not on the phone)
+  buffer, instead of failing
 
 **phosh** (`phosh-patches-0.55/`, on droidian/phosh `group/next/phosh-0.55`,
 bee1861):
